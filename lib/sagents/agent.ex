@@ -57,7 +57,9 @@ defmodule Sagents.Agent do
   alias Sagents.State
   alias Sagents.ToolSearch
   alias LangChain.LangChainError
+  alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.Message
+  alias LangChain.Message.ContentPart
   alias LangChain.Message.ToolResult
   alias LangChain.Chains.LLMChain
   alias Sagents.Middleware.HumanInTheLoop
@@ -109,6 +111,9 @@ defmodule Sagents.Agent do
     # refusal round counts against max_retry_count. See LLMChain's
     # "Failure Limits" docs.
     field :max_refusal_count, :integer, virtual: true
+    # Prompt cache breakpoint at the end of base_system_prompt: `true` or a
+    # cache_control map. nil sends the system prompt as one content part.
+    field :system_prompt_cache_control, :any, virtual: true
     # What each ability set sends (`Sagents.AbilitySets.Index`), computed in
     # new/2 when the stack holds a `Sagents.Middleware.AbilitySetSwitcher`; nil
     # otherwise.
@@ -153,7 +158,8 @@ defmodule Sagents.Agent do
     :mode,
     :max_runs,
     :max_retry_count,
-    :max_refusal_count
+    :max_refusal_count,
+    :system_prompt_cache_control
   ]
   @required_fields [:agent_id, :model]
 
@@ -215,6 +221,17 @@ defmodule Sagents.Agent do
     `LangChain.Message.ToolResult`). When set, refusal rounds are counted apart from
     `:max_retry_count`. A positive integer. (default: `nil`, a refusal round counts as a failed
     round)
+  - `:system_prompt_cache_control` - Puts a prompt cache breakpoint at the end of
+    `:base_system_prompt`. `true` or a `cache_control` map such as
+    `%{"type" => "ephemeral", "ttl" => "1h"}`. The system message is then sent as two content
+    parts: the base prompt carrying the breakpoint, then the middleware system prompts.
+    Conversations whose tools and base prompt match share the cached prefix, while middleware
+    prompts can differ per user. Keep per-user text out of the base prompt, or each user gets
+    their own cache entry. Applies only when the model and every fallback model are
+    `ChatAnthropic`; with any other model the system prompt is sent as one content part.
+    Anthropic allows 4 breakpoints per request, counting the model's own `:cache_control`, and a
+    breakpoint can't have a shorter TTL than one after it, so this TTL must be at least the
+    model's. (default: `nil`, the system prompt is one content part)
 
   ## Options
 
@@ -329,6 +346,7 @@ defmodule Sagents.Agent do
     |> validate_required(@required_fields)
     |> validate_number(:max_retry_count, greater_than: 0)
     |> validate_number(:max_refusal_count, greater_than: 0)
+    |> validate_system_prompt_cache_control()
     |> build_and_initialize_middleware(opts)
     |> resolve_tool_search()
     |> build_ability_index()
@@ -401,6 +419,17 @@ defmodule Sagents.Agent do
     case get_field(changeset, :agent_id) do
       nil -> put_change(changeset, :agent_id, generate_agent_id())
       _existing -> changeset
+    end
+  end
+
+  @doc false
+  def validate_system_prompt_cache_control(changeset) do
+    case get_field(changeset, :system_prompt_cache_control) do
+      value when is_nil(value) or value == true or is_map(value) ->
+        changeset
+
+      _other ->
+        add_error(changeset, :system_prompt_cache_control, "must be true or a cache_control map")
     end
   end
 
@@ -1198,6 +1227,39 @@ defmodule Sagents.Agent do
     end
   end
 
+  @doc false
+  # The system message for an assembled `prompt`. With `:system_prompt_cache_control`
+  # set, the base prompt is its own content part carrying the cache breakpoint, so
+  # middleware fragments after it don't change the cached prefix.
+  @spec system_messages(t(), String.t() | nil) :: [Message.t()]
+  def system_messages(%Agent{} = agent, prompt) when is_binary(prompt) and prompt != "" do
+    [Message.new_system!(system_content(agent, prompt))]
+  end
+
+  def system_messages(_agent, _prompt), do: []
+
+  defp system_content(%Agent{system_prompt_cache_control: nil}, prompt), do: prompt
+
+  defp system_content(
+         %Agent{base_system_prompt: base, system_prompt_cache_control: cache_control} = agent,
+         prompt
+       )
+       when is_binary(base) and base != "" do
+    # Other providers reject or rewrite a multi-part system message, and fallback
+    # models are sent the same messages.
+    if Enum.all?([agent.model | agent.fallback_models || []], &is_struct(&1, ChatAnthropic)) and
+         String.starts_with?(prompt, base) do
+      rest = binary_part(prompt, byte_size(base), byte_size(prompt) - byte_size(base))
+
+      [ContentPart.text!(base, cache_control: cache_control)] ++
+        if(rest == "", do: [], else: [ContentPart.text!(rest)])
+    else
+      prompt
+    end
+  end
+
+  defp system_content(_agent, prompt), do: prompt
+
   # The chain is built for the ability set the state names: its system prompt,
   # tools and inherited middleware are that set's. `run` carries, after a
   # switch, the previous chain's `mode_state`, so the `:max_runs` budget spans
@@ -1206,15 +1268,7 @@ defmodule Sagents.Agent do
     active = AbilitySets.active(agent, state)
     effective = AbilitySets.effective(agent, active)
 
-    # Add system message if we have a system prompt
-    messages_with_system =
-      case effective.system_prompt do
-        prompt when is_binary(prompt) and prompt != "" ->
-          [Message.new_system!(prompt) | messages]
-
-        _other ->
-          messages
-      end
+    messages_with_system = system_messages(agent, effective.system_prompt) ++ messages
 
     chain_config = %{
       llm: agent.model,

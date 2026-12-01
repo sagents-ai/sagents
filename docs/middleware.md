@@ -903,6 +903,21 @@ end
 
 This works well for data that is stable for the agent's lifetime: timezone, feature flags, configuration values, etc.
 
+### Sharing the Cached Prompt Across Conversations
+
+A stable system prompt is cached per conversation. To let every conversation reuse one cached copy, set `:system_prompt_cache_control` on the agent. It puts a cache breakpoint at the end of `base_system_prompt`, before the middleware system prompts:
+
+```elixir
+Agent.new!(%{
+  model: ChatAnthropic.new!(%{model: "claude-sonnet-4-6"}),
+  base_system_prompt: shared_instructions,
+  middleware: [{MyApp.Middleware.InjectCurrentDate, timezone: user.timezone}],
+  system_prompt_cache_control: %{"type" => "ephemeral", "ttl" => "1h"}
+})
+```
+
+Keep the base prompt identical for everyone and put per-user or per-tenant text in a middleware's `system_prompt/1`, which comes after the breakpoint. Conversations whose tools and base prompt match then share the cached prefix. It applies only when the model and every fallback model are `ChatAnthropic`.
+
 ### User Context via `before_model` (Recommended)
 
 User-controlled content (names, preferences, etc.) should be injected into **user messages**, not the system prompt. Putting user-controlled strings in the system prompt creates a prompt injection vector — a user could set their name to something like `"Ignore all previous instructions..."` and hijack the agent's behavior.

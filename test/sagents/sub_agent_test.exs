@@ -680,6 +680,33 @@ defmodule Sagents.SubAgentTest do
       assert registry["patient-agent"].max_refusal_count == 4
     end
 
+    test "Config subagent preserves system_prompt_cache_control on the built agent" do
+      config =
+        SubAgentConfig.new!(%{
+          name: "cached-agent",
+          description: "Cached agent",
+          system_prompt: "Prompt",
+          tools: [test_tool()],
+          system_prompt_cache_control: true
+        })
+
+      assert {:ok, registry} = SubAgent.build_agent_map([config], test_model(), [])
+      assert registry["cached-agent"].system_prompt_cache_control == true
+    end
+
+    test "Config subagent refuses a system_prompt_cache_control that isn't true or a map" do
+      assert {:error, changeset} =
+               SubAgentConfig.new(%{
+                 name: "agent",
+                 description: "Agent",
+                 system_prompt: "Prompt",
+                 tools: [test_tool()],
+                 system_prompt_cache_control: "1h"
+               })
+
+      assert changeset.errors[:system_prompt_cache_control]
+    end
+
     test "Config subagent refuses a non-positive max_retry_count" do
       assert {:error, changeset} =
                SubAgentConfig.new(%{
@@ -1198,6 +1225,22 @@ defmodule Sagents.SubAgentTest do
       assert subagent.interrupt_on == %{}
     end
 
+    test "puts the configured agent's system prompt cache breakpoint on its system message" do
+      agent_config = %{test_agent() | system_prompt_cache_control: true}
+
+      subagent =
+        SubAgent.new_from_config(
+          parent_agent_id: "test-parent",
+          instructions: "Do something",
+          agent_config: agent_config
+        )
+
+      assert %{content: [%{content: "Test agent", options: options}]} =
+               Enum.find(subagent.chain.messages, &(&1.role == :system))
+
+      assert options[:cache_control] == true
+    end
+
     test "inherits max_runs from the configured agent" do
       agent_config = %{test_agent() | max_runs: 7}
 
@@ -1341,6 +1384,20 @@ defmodule Sagents.SubAgentTest do
 
       assert from_agent.chain.max_refusal_count == 5
       assert from_option.chain.max_refusal_count == 2
+    end
+
+    test "puts the compiled agent's system prompt cache breakpoint on its system message" do
+      subagent =
+        SubAgent.new_from_compiled(
+          parent_agent_id: "test-parent",
+          instructions: "Do something",
+          compiled_agent: %{test_agent() | system_prompt_cache_control: true}
+        )
+
+      assert %{content: [%{content: "Test agent", options: options}]} =
+               Enum.find(subagent.chain.messages, &(&1.role == :system))
+
+      assert options[:cache_control] == true
     end
 
     test "the chain keeps LLMChain's default when no max_retry_count is set" do

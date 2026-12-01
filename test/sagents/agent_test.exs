@@ -6,6 +6,7 @@ defmodule Sagents.AgentTest do
 
   alias Sagents.{Agent, Middleware, State}
   alias LangChain.ChatModels.ChatAnthropic
+  alias LangChain.ChatModels.ChatOpenAI
   alias LangChain.Message
   alias LangChain.Message.ToolCall
   alias LangChain.Message.ToolResult
@@ -433,6 +434,158 @@ defmodule Sagents.AgentTest do
     test "max_refusal_count must be a positive integer" do
       assert {:error, changeset} = Agent.new(%{model: mock_model(), max_refusal_count: 0})
       assert changeset.errors[:max_refusal_count]
+    end
+  end
+
+  describe "system_prompt_cache_control" do
+    @cache_control %{"type" => "ephemeral", "ttl" => "1h"}
+
+    defp cached_agent(attrs) do
+      Agent.new!(
+        Map.merge(
+          %{
+            model: mock_model(),
+            base_system_prompt: "Shared instructions",
+            middleware: [{TestMiddleware1, [name: "per-user"]}],
+            system_prompt_cache_control: @cache_control
+          },
+          attrs
+        ),
+        replace_default_middleware: true
+      )
+    end
+
+    defp system_message(agent) do
+      {:ok, chain} = Agent.build_chain(agent, [], State.new!(), nil)
+      Enum.find(chain.messages, &(&1.role == :system))
+    end
+
+    test "puts the breakpoint on the base prompt and sends middleware prompts after it" do
+      assert %Message{content: [base, rest]} = system_message(cached_agent(%{}))
+
+      assert base.content == "Shared instructions"
+      assert base.options[:cache_control] == @cache_control
+      assert rest.content == "\n\nPrompt from per-user"
+      refute rest.options[:cache_control]
+    end
+
+    test "splits the system prompt without changing its text" do
+      cached = system_message(cached_agent(%{}))
+      plain = system_message(cached_agent(%{system_prompt_cache_control: nil}))
+
+      assert Enum.map_join(cached.content, & &1.content) ==
+               Enum.map_join(plain.content, & &1.content)
+    end
+
+    test "sends one content part when unset" do
+      assert %Message{content: [%{content: "Shared instructions\n\nPrompt from per-user"}]} =
+               system_message(cached_agent(%{system_prompt_cache_control: nil}))
+    end
+
+    test "sends one content part without a breakpoint when the model isn't ChatAnthropic" do
+      agent = cached_agent(%{model: ChatOpenAI.new!(%{model: "gpt-4o"})})
+
+      assert %Message{
+               content: [
+                 %{content: "Shared instructions\n\nPrompt from per-user", options: options}
+               ]
+             } =
+               system_message(agent)
+
+      refute options[:cache_control]
+    end
+
+    test "sends one content part without a breakpoint when a fallback model isn't ChatAnthropic" do
+      agent = cached_agent(%{fallback_models: [ChatOpenAI.new!(%{model: "gpt-4o"})]})
+
+      assert %Message{
+               content: [
+                 %{content: "Shared instructions\n\nPrompt from per-user", options: options}
+               ]
+             } =
+               system_message(agent)
+
+      refute options[:cache_control]
+    end
+
+    test "puts the breakpoint on the base prompt in the active ability set's prompt" do
+      fragment_mw = fn id, prompt ->
+        {Sagents.TestAbilityMiddleware, id: id, tools: [], prompt: prompt}
+      end
+
+      agent =
+        cached_agent(%{
+          middleware: [
+            {Sagents.Middleware.AbilitySetSwitcher,
+             sets: %{
+               "billing" => %{
+                 name: "Billing",
+                 when_to_use: "Invoices.",
+                 middleware: [fragment_mw.("billing_mw", "Billing fragment.")]
+               },
+               "devices" => %{
+                 name: "Devices",
+                 when_to_use: "Devices.",
+                 middleware: [fragment_mw.("devices_mw", "Devices fragment.")]
+               }
+             }}
+          ]
+        })
+
+      state = State.new!(%{metadata: %{"active_ability_set" => "billing"}})
+      {:ok, chain} = Agent.build_chain(agent, [], state, nil)
+
+      assert %Message{content: [base, rest]} = Enum.find(chain.messages, &(&1.role == :system))
+      assert base.content == "Shared instructions"
+      assert base.options[:cache_control] == @cache_control
+      assert rest.content =~ "Billing fragment."
+    end
+
+    test "sends one part when no middleware adds a prompt" do
+      agent =
+        Agent.new!(
+          %{
+            model: mock_model(),
+            base_system_prompt: "Shared instructions",
+            system_prompt_cache_control: true
+          },
+          replace_default_middleware: true
+        )
+
+      assert %Message{content: [%{content: "Shared instructions", options: options}]} =
+               system_message(agent)
+
+      assert options[:cache_control] == true
+    end
+
+    test "sends no breakpoint without a base prompt" do
+      agent = cached_agent(%{base_system_prompt: nil})
+
+      assert %Message{content: [%{content: "Prompt from per-user", options: options}]} =
+               system_message(agent)
+
+      refute options[:cache_control]
+    end
+
+    test "places the breakpoint on the base prompt's block in the Anthropic request" do
+      {:ok, chain} = Agent.build_chain(cached_agent(%{}), [], State.new!(), nil)
+
+      assert %{system: [base, rest]} = ChatAnthropic.for_api(chain.llm, chain.messages, [])
+
+      assert base == %{
+               "type" => "text",
+               "text" => "Shared instructions",
+               "cache_control" => @cache_control
+             }
+
+      refute Map.has_key?(rest, "cache_control")
+    end
+
+    test "must be true or a map" do
+      assert {:error, changeset} =
+               Agent.new(%{model: mock_model(), system_prompt_cache_control: "1h"})
+
+      assert changeset.errors[:system_prompt_cache_control]
     end
   end
 
