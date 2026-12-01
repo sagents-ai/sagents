@@ -258,6 +258,9 @@ Because the base is copied rather than rewritten, every fork's prefix is
 byte-identical by construction. Put the breakpoint on the tail of the base: it is
 written once, by whichever fork runs first, and hit by all the rest.
 
+The system prompt is rebuilt from the agent rather than copied, so a breakpoint
+on it comes from the agent's `:system_prompt_cache_control` option instead.
+
 ## Relationships between forks are yours
 
 The library returns state. It keeps no fork registry, tracks no parent/child
