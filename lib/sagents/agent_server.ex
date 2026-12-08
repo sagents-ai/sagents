@@ -3069,11 +3069,58 @@ defmodule Sagents.AgentServer do
     end
   end
 
+  # A message none of the clauses above claims is offered to the middleware
+  # through `c:Sagents.Middleware.handle_info/3`, in middleware order. Each
+  # middleware that takes it receives the state the previous one returned. A
+  # message no middleware takes is unexpected, and is logged at debug level to
+  # avoid noise. This clause has to stay the last one.
   @impl true
-  def handle_info(msg, server_state) do
-    # Catch-all for unexpected messages (log at debug level to avoid noise)
-    Logger.debug("AgentServer received unexpected message: #{inspect(msg)}")
-    {:noreply, server_state}
+  def handle_info(message, server_state) do
+    offered =
+      Enum.reduce(server_state.agent.middleware, {server_state.state, false}, fn entry, acc ->
+        offer_process_message(entry, message, acc, server_state)
+      end)
+
+    case offered do
+      {state, true} ->
+        {:noreply, %{server_state | state: state}}
+
+      {_state, false} ->
+        Logger.debug("AgentServer received unexpected message: #{inspect(message)}")
+        {:noreply, server_state}
+    end
+  end
+
+  # A middleware that takes a process message gets what the
+  # `:middleware_message` clause above gives `handle_message/3`: a telemetry
+  # event, then the returned state with its debug event, or a logged error.
+  defp offer_process_message(entry, message, {state, taken?}, server_state) do
+    case Middleware.apply_handle_info(message, state, entry) do
+      :skip ->
+        {state, taken?}
+
+      {:ok, %State{} = updated_state} ->
+        emit_process_message_received(entry, server_state)
+        broadcast_debug_event(server_state, {:agent_state_update, entry.id, updated_state})
+        {updated_state, true}
+
+      {:error, reason} ->
+        emit_process_message_received(entry, server_state)
+
+        Logger.error(
+          "Error handling process message for #{inspect(entry.id)}: #{inspect(reason)}"
+        )
+
+        {state, true}
+    end
+  end
+
+  defp emit_process_message_received(%MiddlewareEntry{id: middleware_id}, server_state) do
+    :telemetry.execute(
+      [:sagents, :middleware, :info, :received],
+      %{count: 1},
+      %{middleware_id: middleware_id, agent_id: server_state.agent.agent_id}
+    )
   end
 
   # A process that lost a name conflict does not own its conversation. Its

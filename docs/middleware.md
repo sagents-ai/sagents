@@ -26,6 +26,8 @@ Middleware is the primary extension mechanism in Sagents. Each middleware can:
   {:ok, State.t()} | {:cont, State.t()} | {:interrupt, State.t(), map()} | {:error, reason}
 @callback handle_message(message :: term(), state :: State.t(), config :: map()) ::
   {:ok, State.t()} | {:error, reason}
+@callback handle_info(message :: term(), state :: State.t(), config :: map()) ::
+  {:ok, State.t()} | {:error, reason}
 @callback on_server_start(state :: State.t(), config :: map()) ::
   {:ok, State.t()} | {:error, reason}
 @callback restorable_interrupt?(interrupt_data :: map()) :: boolean()

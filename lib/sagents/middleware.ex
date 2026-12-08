@@ -362,6 +362,106 @@ defmodule Sagents.Middleware do
               | {:error, term()}
 
   @doc """
+  Handle a process message that the AgentServer does not handle itself.
+
+  The AgentServer is a process, and a middleware can have messages delivered
+  to it: by subscribing it to a `Phoenix.PubSub` topic, by setting a timer with
+  `Process.send_after/3`, or by giving its pid to another process. Every
+  message the server does not claim for itself is offered to the middleware
+  through this callback. A middleware can then react to a broadcast when it
+  arrives, instead of checking for a result on a timer.
+
+  Subscribe in `c:on_server_start/2`, which runs in the AgentServer process:
+
+      def on_server_start(state, _config) do
+        Phoenix.PubSub.subscribe(MyApp.PubSub, "agent_jobs:\#{state.agent_id}")
+        {:ok, state}
+      end
+
+      def handle_info({:job_finished, job_id, summary}, state, _config) do
+        # A cast, so it is safe to call from inside the AgentServer.
+        AgentServer.queue_message_from_tool(
+          state.agent_id,
+          Message.new_user!("Job \#{job_id} finished: \#{summary}"),
+          display: :none
+        )
+
+        {:ok, state}
+      end
+
+  ## Which middleware are called
+
+  There is no registration step and a message has no addressee. Defining the
+  callback is the opt-in, and a middleware takes a message by having a clause
+  that matches it. No catch-all clause is needed. The server offers the
+  message to each middleware in the agent's middleware order:
+
+  | The middleware | What happens |
+  | --- | --- |
+  | Does not define `handle_info/3` | Skipped |
+  | Defines it, and no clause matches the message | Skipped |
+  | Returns `{:ok, state}` | The next middleware receives that state |
+  | Returns `{:error, reason}` | Logged as an error, the state is unchanged, and the next middleware is still offered the message |
+  | Returns anything else, or raises | Not caught. The AgentServer exits, as it does for `c:handle_message/3` |
+
+  When several middleware match one message, all of them run. A message that
+  no middleware takes is logged at debug level and dropped.
+
+  The state the last middleware returns becomes the server's state. A process
+  message is not user activity, so it does not reset the inactivity timer.
+
+  ## Limits
+
+  - **Handlers run in the AgentServer process.** Return quickly. Do not call
+    an `AgentServer` function that is a `GenServer.call` to the same agent,
+    such as `add_message/3` or `get_state/1`: a process cannot call itself.
+    Casts such as `queue_message_from_tool/3` and `publish_event_from/2` are
+    safe.
+  - **State returned during a run does not last.** A run executes in its own
+    task on a copy of the state, and the state it finishes with replaces the
+    server's. A change returned here while the agent is `:running` is gone
+    when the run ends. Act through side effects, carry what you need in the
+    message, or read a changing fact from its source in `c:before_model/2`.
+    The same is true of `c:handle_message/3`.
+  - **Subscribe from the server process.** `c:on_server_start/2`,
+    `c:handle_message/3` and this callback run in the AgentServer. Tools,
+    `c:before_model/2` and `c:after_model/2` run in the execution task, where
+    `self()` is not the server and a subscription ends with the run.
+  - **Subscribe to a topic once.** `Phoenix.PubSub` delivers a message once per
+    subscription. If two middleware each subscribe the server to one topic,
+    each of them is called twice for every broadcast.
+  - **A subscription ends with the process.** `c:on_server_start/2` runs again
+    when an agent restarts or moves to another node, so a subscription made
+    there is made again. One made later is not, and a broadcast sent while no
+    process was running is not delivered.
+  - **Messages the server claims are never offered.** These are any
+    `{reference, term}` tuple (read as the reply of the server's own task, so
+    do not start a `Task.async/1` here), `{:DOWN, ...}`, `{:EXIT, ...}`,
+    `{:llm_deltas, _}`, `:inactivity_timeout`, `:shutdown_no_viewers`,
+    presence diffs, and the `{:middleware_message, id, message}` envelope
+    behind `AgentServer.notify_middleware/3`.
+  - **Do not call `Process.monitor/1` from a middleware.** The server reads a
+    `:DOWN` message it does not recognize as its execution task going down,
+    and for any reason other than `:normal` puts the agent into `:error`.
+  - **Sub-agents are not covered.** Only the AgentServer offers messages. A
+    middleware running inside a sub-agent is not called.
+
+  ## Parameters
+
+  - `message` - The process message (any term)
+  - `state` - The current `Sagents.State` struct
+  - `config` - The middleware configuration from `init/1`
+
+  ## Returns
+
+  - `{:ok, updated_state}` - Success with potentially modified state
+  - `{:error, reason}` - Failure (logged but does not halt agent execution)
+  """
+  @callback handle_info(message :: term(), State.t(), middleware_config) ::
+              {:ok, State.t()}
+              | {:error, term()}
+
+  @doc """
   Provide the state schema module for this middleware.
 
   If the middleware needs to add fields to the agent state, it should
@@ -377,6 +477,10 @@ defmodule Sagents.Middleware do
   This allows middleware to perform initialization actions that require
   the AgentServer to be running, such as broadcasting initial state to
   subscribers (e.g., TODOs for UI display).
+
+  It runs in the AgentServer process, so it is also the place to subscribe
+  that process to a `Phoenix.PubSub` topic. `c:handle_info/3` receives the
+  broadcasts.
 
   Receives the current state and middleware config.
   Returns `{:ok, state}` (state is not typically modified here but could be).
@@ -581,6 +685,7 @@ defmodule Sagents.Middleware do
     after_model: 2,
     transform_display_message: 2,
     handle_message: 3,
+    handle_info: 3,
     state_schema: 0,
     on_server_start: 2,
     callbacks: 1,
@@ -833,6 +938,41 @@ defmodule Sagents.Middleware do
       module.handle_message(message, state, config)
     rescue
       UndefinedFunctionError -> {:ok, state}
+    end
+  end
+
+  @doc """
+  Offer a process message to a middleware's handle_info callback.
+
+  A middleware takes a message by having a `handle_info/3` clause that matches
+  it. This returns `:skip` when the middleware does not take the message:
+  either it does not implement the callback, or no clause of the callback
+  matches. An error raised by other code inside a matching clause is not a
+  skip and is raised again.
+
+  ## Parameters
+
+  - `message` - The process message to offer
+  - `state` - The current agent state
+  - `entry` - MiddlewareEntry struct with module and config
+
+  ## Returns
+
+  - `{:ok, updated_state}` - Success with potentially modified state
+  - `{:error, reason}` - Error from middleware
+  - `:skip` - The middleware does not take this message
+  """
+  @spec apply_handle_info(term(), State.t(), Sagents.MiddlewareEntry.t()) ::
+          {:ok, State.t()} | {:error, term()} | :skip
+  def apply_handle_info(message, state, %MiddlewareEntry{module: module, config: config}) do
+    try do
+      module.handle_info(message, state, config)
+    rescue
+      error in [UndefinedFunctionError, FunctionClauseError] ->
+        case error do
+          %{module: ^module, function: :handle_info, arity: 3} -> :skip
+          _other -> reraise error, __STACKTRACE__
+        end
     end
   end
 

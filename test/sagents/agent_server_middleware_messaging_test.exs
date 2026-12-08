@@ -1,6 +1,8 @@
 defmodule Sagents.AgentServerMiddlewareMessagingTest do
   use Sagents.BaseCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias Sagents.{AgentServer, State, Middleware, MiddlewareEntry}
 
   setup do
@@ -329,5 +331,245 @@ defmodule Sagents.AgentServerMiddlewareMessagingTest do
       # Should receive broadcast event on debug channel wrapped in {:debug, event} tuple
       assert_receive {:agent, {:debug, {:agent_state_update, TestMiddleware, _state}}}, 100
     end
+  end
+
+  describe "process messages (handle_info/3)" do
+    # Takes `{:job_finished, job_id}`. Each instance adds its `:label` to the
+    # "handled_by" metadata, which then lists the instances that ran, in order.
+    # An instance given an `:error` option returns that error instead.
+    defmodule JobMiddleware do
+      @behaviour Middleware
+
+      @impl true
+      def handle_info({:job_finished, job_id}, state, config) do
+        handled_by = State.get_metadata(state, "handled_by", [])
+        send(config.test_pid, {:job_handled, config.label, job_id, handled_by})
+
+        case config do
+          %{error: reason} ->
+            {:error, reason}
+
+          _no_error ->
+            {:ok, State.put_metadata(state, "handled_by", handled_by ++ [config.label])}
+        end
+      end
+    end
+
+    # Subscribes the AgentServer to a topic of its own when the server starts.
+    defmodule SubscribingMiddleware do
+      @behaviour Middleware
+
+      @impl true
+      def on_server_start(state, _config) do
+        :ok = Phoenix.PubSub.subscribe(:langchain_pubsub, "agent_jobs:#{state.agent_id}")
+        {:ok, state}
+      end
+
+      @impl true
+      def handle_info({:job_finished, job_id}, state, config) do
+        send(config.test_pid, {:broadcast_handled, job_id})
+        {:ok, State.put_metadata(state, "finished_job", job_id)}
+      end
+    end
+
+    # Takes every message it is offered.
+    defmodule EveryMessageMiddleware do
+      @behaviour Middleware
+
+      @impl true
+      def handle_info(message, state, config) do
+        send(config.test_pid, {:offered, message})
+        {:ok, state}
+      end
+    end
+
+    # Returns `:ok` with something that is not a state.
+    defmodule BadReturnMiddleware do
+      @behaviour Middleware
+
+      @impl true
+      def handle_info({:job_finished, _job_id}, _state, _config), do: {:ok, :not_a_state}
+    end
+
+    test "a message sent to the server reaches a middleware that matches it" do
+      {agent_id, server_pid} =
+        start_agent_server([{JobMiddleware, [label: :jobs, test_pid: self()]}])
+
+      send(server_pid, {:job_finished, "job-1"})
+
+      assert_receive {:job_handled, :jobs, "job-1", []}, 1000
+      assert handled_by(agent_id) == [:jobs]
+    end
+
+    test "a PubSub broadcast reaches a middleware that subscribed in on_server_start/2" do
+      {agent_id, _server_pid} = start_agent_server([{SubscribingMiddleware, [test_pid: self()]}])
+
+      # on_server_start/2 runs before the server answers its first call, so the
+      # subscription exists once this returns.
+      AgentServer.get_state(agent_id)
+
+      Phoenix.PubSub.broadcast(
+        :langchain_pubsub,
+        "agent_jobs:#{agent_id}",
+        {:job_finished, "job-1"}
+      )
+
+      assert_receive {:broadcast_handled, "job-1"}, 1000
+      assert agent_id |> AgentServer.get_state() |> State.get_metadata("finished_job") == "job-1"
+    end
+
+    test "a middleware without the callback is skipped" do
+      {agent_id, server_pid} = start_agent_server([{TestMiddleware, []}])
+
+      send(server_pid, {:not_for_any_middleware, agent_id})
+
+      # The server answers this after the message above, so it has dealt with it.
+      assert agent_id |> AgentServer.get_state() |> State.get_metadata("test_value") == nil
+      assert Process.alive?(server_pid)
+    end
+
+    test "a middleware with no clause for the message is skipped" do
+      middleware_id = "jobs-#{System.unique_integer([:positive])}"
+
+      {agent_id, server_pid} =
+        start_agent_server([{JobMiddleware, [id: middleware_id, label: :jobs, test_pid: self()]}])
+
+      log =
+        capture_log(fn ->
+          send(server_pid, {:not_for_any_middleware, agent_id})
+          # The server answers this after the message above, so it has dealt with it.
+          assert handled_by(agent_id) == nil
+        end)
+
+      refute log =~ "Error handling process message for #{inspect(middleware_id)}"
+      refute_received {:job_handled, :jobs, _job_id, _handled_by}
+      assert Process.alive?(server_pid)
+    end
+
+    test "every middleware that matches runs, in order, on the state the previous one returned" do
+      {agent_id, server_pid} =
+        start_agent_server([
+          {JobMiddleware, [id: "first", label: :first, test_pid: self()]},
+          {JobMiddleware, [id: "second", label: :second, test_pid: self()]}
+        ])
+
+      send(server_pid, {:job_finished, "job-1"})
+
+      assert_receive {:job_handled, :first, "job-1", []}, 1000
+      assert_receive {:job_handled, :second, "job-1", [:first]}, 1000
+      assert handled_by(agent_id) == [:first, :second]
+    end
+
+    test "an error from one middleware is logged, and the next middleware still runs" do
+      failing_id = "failing-#{System.unique_integer([:positive])}"
+
+      {agent_id, server_pid} =
+        start_agent_server([
+          {JobMiddleware,
+           [id: failing_id, label: :failing, test_pid: self(), error: :lookup_failed]},
+          {JobMiddleware, [id: "second", label: :second, test_pid: self()]}
+        ])
+
+      log =
+        capture_log(fn ->
+          send(server_pid, {:job_finished, "job-1"})
+          # The server answers this after the message above, so it has dealt with it.
+          assert handled_by(agent_id) == [:second]
+        end)
+
+      assert_received {:job_handled, :failing, "job-1", []}
+      assert_received {:job_handled, :second, "job-1", []}
+
+      assert log =~
+               "Error handling process message for #{inspect(failing_id)}: :lookup_failed"
+    end
+
+    test "messages the server handles itself are not offered" do
+      {_agent_id, server_pid} =
+        start_agent_server([{EveryMessageMiddleware, [test_pid: self()]}])
+
+      send(server_pid, {:llm_deltas, []})
+      send(server_pid, {:middleware_message, EveryMessageMiddleware, :for_handle_message})
+      send(server_pid, :sent_after_the_server_messages)
+
+      # The mailbox is ordered, so the server has dealt with the first two by now.
+      assert_receive {:offered, :sent_after_the_server_messages}, 1000
+      refute_received {:offered, {:llm_deltas, _deltas}}
+      refute_received {:offered, {:middleware_message, _middleware_id, _message}}
+    end
+
+    test "broadcasts the state a middleware returned on the debug channel" do
+      {agent_id, server_pid} =
+        start_agent_server([{JobMiddleware, [label: :jobs, test_pid: self()]}])
+
+      {:ok, _server, _ref} = AgentServer.subscribe(agent_id, :debug)
+
+      send(server_pid, {:job_finished, "job-1"})
+
+      assert_receive {:agent, {:debug, {:agent_state_update, JobMiddleware, %State{} = state}}},
+                     1000
+
+      assert State.get_metadata(state, "handled_by") == [:jobs]
+    end
+
+    test "emits a telemetry event for each middleware that takes a message, and for no other" do
+      {agent_id, server_pid} =
+        start_agent_server([
+          {TestMiddleware, []},
+          {JobMiddleware, [id: "first", label: :first, test_pid: self()]},
+          {JobMiddleware, [id: "second", label: :second, test_pid: self()]}
+        ])
+
+      handler_id = "process-message-received-#{agent_id}"
+
+      :telemetry.attach(
+        handler_id,
+        [:sagents, :middleware, :info, :received],
+        &__MODULE__.forward_telemetry/4,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      send(server_pid, {:job_finished, "job-1"})
+      send(server_pid, {:not_for_any_middleware, agent_id})
+      # The server answers this after both messages, so every event has been emitted.
+      AgentServer.get_state(agent_id)
+
+      assert_received {:telemetry, %{count: 1}, %{middleware_id: "first", agent_id: ^agent_id}}
+      assert_received {:telemetry, %{count: 1}, %{middleware_id: "second", agent_id: ^agent_id}}
+      refute_received {:telemetry, _measurements, %{agent_id: ^agent_id}}
+    end
+
+    test "a return that is not {:ok, state} or {:error, reason} stops the server" do
+      Process.flag(:trap_exit, true)
+      {_agent_id, server_pid} = start_agent_server([{BadReturnMiddleware, []}])
+
+      send(server_pid, {:job_finished, "job-1"})
+
+      assert_receive {:EXIT, ^server_pid, {{:case_clause, {:ok, :not_a_state}}, _stacktrace}},
+                     1000
+    end
+  end
+
+  def forward_telemetry(_event, measurements, metadata, test_pid) do
+    send(test_pid, {:telemetry, measurements, metadata})
+  end
+
+  defp start_agent_server(middleware_specs) do
+    agent = create_test_agent(middleware: middleware_specs)
+
+    {:ok, server_pid} =
+      AgentServer.start_link(
+        agent: agent,
+        name: AgentServer.get_name(agent.agent_id),
+        pubsub: nil
+      )
+
+    {agent.agent_id, server_pid}
+  end
+
+  defp handled_by(agent_id) do
+    agent_id |> AgentServer.get_state() |> State.get_metadata("handled_by")
   end
 end
