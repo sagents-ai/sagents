@@ -439,4 +439,43 @@ defmodule Sagents.MiddlewareTest do
       refute Middleware.apply_restorable_interrupt?(entry, "string")
     end
   end
+
+  describe "side_chain_context/2" do
+    test "carries the state's agent_id, conversation_id and user_request_seq" do
+      state =
+        Sagents.State.new!(%{agent_id: "agent-1", conversation_id: "conv-1", user_request_seq: 3})
+
+      assert Middleware.side_chain_context(state) == %{
+               agent_id: "agent-1",
+               conversation_id: "conv-1",
+               user_request_seq: 3
+             }
+    end
+
+    test "keeps a nil conversation_id and the default user_request_seq" do
+      context = Middleware.side_chain_context(Sagents.State.new!(%{agent_id: "agent-1"}))
+
+      assert Map.has_key?(context, :conversation_id)
+      assert context.conversation_id == nil
+      assert context.user_request_seq == 0
+    end
+
+    test "adds extra entries, with the identity keys winning over the same keys in extra" do
+      state =
+        Sagents.State.new!(%{agent_id: "agent-1", conversation_id: "conv-1", user_request_seq: 3})
+
+      context =
+        Middleware.side_chain_context(state, %{
+          agent_id: "other-agent",
+          conversation_id: "other-conv",
+          user_request_seq: 99,
+          otel_attributes: %{"tenant.id" => "t-1"}
+        })
+
+      assert context.agent_id == "agent-1"
+      assert context.conversation_id == "conv-1"
+      assert context.user_request_seq == 3
+      assert context.otel_attributes == %{"tenant.id" => "t-1"}
+    end
+  end
 end

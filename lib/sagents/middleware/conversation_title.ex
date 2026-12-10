@@ -50,7 +50,8 @@ defmodule Sagents.Middleware.ConversationTitle do
   alias LangChain.Chains.TextToTitleChain
   alias LangChain.Message
   alias Sagents.AgentServer
-  alias Sagents.State
+  alias Sagents.Middleware
+  alias Sagents.Middleware.ProcessContext
 
   @default_examples [
     "Debug payment processing error",
@@ -73,8 +74,10 @@ defmodule Sagents.Middleware.ConversationTitle do
   - `:callbacks` - List of LangChain callback maps for the title chain. Title
     generation runs in its own chain, outside the agent's, so the agent's
     callbacks never see it; this is how a caller observes it, for example
-    `on_message_processed` to record the title model's token usage
-    (default: `[]`)
+    `on_message_processed` to record the title model's token usage. The
+    chain's `custom_context` holds the agent's `agent_id`, `conversation_id`
+    and `user_request_seq` (see `Sagents.Middleware.side_chain_context/2`),
+    taken when the title task starts (default: `[]`)
   - `:id` - Custom middleware ID for multiple instances (default: module name)
 
   ## Returns
@@ -166,7 +169,7 @@ defmodule Sagents.Middleware.ConversationTitle do
   @doc """
   Handle messages from async title generation tasks.
 
-  This callback receives messages sent by the async task spawned in `after_model/2`.
+  This callback receives messages sent by the async task spawned in `before_model/2`.
   It handles both success and failure cases.
 
   ## Success Message: `{:title_generated, title}`
@@ -211,9 +214,6 @@ defmodule Sagents.Middleware.ConversationTitle do
 
   # Spawn async task to generate title
   defp spawn_title_generation_task(state, config) do
-    # Capture AgentServer PID (self() in middleware callback context)
-    server_pid = self()
-
     # TODO: THE MIDDLEWARE ID shouldn't reading with default shouldn't be done here like this. This is business logic to me. It should be the ID. The ID should be set correctly earlier. Or it should use a function so the default behavior is more consistent.
 
     # Get the middleware ID for message routing
@@ -238,6 +238,10 @@ defmodule Sagents.Middleware.ConversationTitle do
               "Ensure State.from_serialized(agent_id, data) is called when deserializing."
     end
 
+    # Taken now, not inside the task, so the title is attributed to the user
+    # request that triggered it.
+    custom_context = Middleware.side_chain_context(state)
+
     # Emit telemetry for task spawn
     :telemetry.execute(
       [:sagents, :middleware, :task, :spawned],
@@ -247,6 +251,12 @@ defmodule Sagents.Middleware.ConversationTitle do
 
     Task.start(fn ->
       try do
+        # The task is a new process, so it starts without the caller context
+        # (OpenTelemetry, Sentry, tenancy) that ProcessContext carries for the
+        # agent. Applying it here puts the title chain's spans in the agent's
+        # trace. A no-op when the agent has no ProcessContext.
+        ProcessContext.apply_from_state(state)
+
         # Publish debug event for title generation start
         AgentServer.publish_debug_event_from(
           agent_id,
@@ -255,7 +265,7 @@ defmodule Sagents.Middleware.ConversationTitle do
         )
 
         # Generate title using TextToTitleChain
-        title = generate_title(user_text, config)
+        title = generate_title(user_text, custom_context, config)
 
         # Publish debug event for successful completion
         AgentServer.publish_debug_event_from(
@@ -296,10 +306,12 @@ defmodule Sagents.Middleware.ConversationTitle do
             %{middleware: middleware_id, task_type: :title_generation, error: inspect(error)}
           )
 
-          # Send failure message back to AgentServer
-          send(
-            server_pid,
-            {:middleware_message, middleware_id, {:title_generation_failed, error}}
+          # before_model runs in the agent's execution task, not the
+          # AgentServer, so the reply is addressed through the agent_id.
+          AgentServer.notify_middleware(
+            agent_id,
+            middleware_id,
+            {:title_generation_failed, error}
           )
       catch
         kind, reason ->
@@ -326,21 +338,23 @@ defmodule Sagents.Middleware.ConversationTitle do
             }
           )
 
-          send(
-            server_pid,
-            {:middleware_message, middleware_id, {:title_generation_failed, {kind, reason}}}
+          AgentServer.notify_middleware(
+            agent_id,
+            middleware_id,
+            {:title_generation_failed, {kind, reason}}
           )
       end
     end)
   end
 
   # Generate title using TextToTitleChain
-  defp generate_title(user_text, config) do
+  defp generate_title(user_text, custom_context, config) do
     chain_config = %{
       llm: config.chat_model,
       input_text: user_text,
       examples: config.examples,
-      callbacks: Map.get(config, :callbacks, [])
+      callbacks: Map.get(config, :callbacks, []),
+      custom_context: custom_context
     }
 
     # Add custom prompt template if provided

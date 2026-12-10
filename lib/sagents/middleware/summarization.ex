@@ -30,7 +30,8 @@ defmodule Sagents.Middleware.Summarization do
         max_tokens_before_summary: 170_000,    # Token threshold (default: 170k)
         messages_to_keep: 6,                   # Recent messages to preserve (default: 6)
         summary_prompt: custom_prompt,         # Custom summarization prompt
-        token_counter: &custom_counter/1       # Custom token counting function
+        token_counter: &custom_counter/1,      # Custom token counting function
+        callbacks: [%{on_llm_token_usage: &record_usage/2}]  # Observe the summary run
       ]}
 
   ## Configuration Options
@@ -40,6 +41,18 @@ defmodule Sagents.Middleware.Summarization do
   - `:messages_to_keep` - Number of recent messages to preserve intact. Default: 6
   - `:summary_prompt` - Custom prompt for summarization. Uses intelligent default.
   - `:token_counter` - Function to count tokens. Defaults to approximate counting.
+  - `:callbacks` - List of LangChain callback maps for the summary chain. The
+    summary runs in its own chain, outside the agent's, so the agent's
+    callbacks never see it; this is how a caller observes it, for example
+    `on_message_processed` to record the summary model's token usage. The
+    chain's `custom_context` holds the agent's `agent_id`, `conversation_id`
+    and `user_request_seq` (see `Sagents.Middleware.side_chain_context/2`).
+    Default: `[]`
+
+  When the agent uses the default middleware stack, pass these through
+  `Agent.new/2`'s `summarization_opts`:
+
+      Agent.new(attrs, summarization_opts: [callbacks: [handler]])
 
   ## Position in Middleware Stack
 
@@ -124,6 +137,7 @@ defmodule Sagents.Middleware.Summarization do
 
   alias Sagents.State
   alias Sagents.AgentServer
+  alias Sagents.Middleware
   alias LangChain.Message
   alias LangChain.TokenUsage
   alias LangChain.Chains.SummarizeConversationChain
@@ -163,7 +177,8 @@ defmodule Sagents.Middleware.Summarization do
         Keyword.get(opts, :max_tokens_before_summary, @default_max_tokens),
       messages_to_keep: Keyword.get(opts, :messages_to_keep, @default_messages_to_keep),
       summary_prompt: Keyword.get(opts, :summary_prompt, @default_summary_prompt),
-      token_counter: Keyword.get(opts, :token_counter, &count_tokens_approximately/1)
+      token_counter: Keyword.get(opts, :token_counter, &count_tokens_approximately/1),
+      callbacks: Keyword.get(opts, :callbacks, [])
     }
 
     {:ok, config}
@@ -344,7 +359,12 @@ defmodule Sagents.Middleware.Summarization do
           llm: model,
           keep_count: 0,
           threshold_count: 2,
-          override_system_prompt: config.summary_prompt
+          override_system_prompt: config.summary_prompt,
+          callbacks: Map.get(config, :callbacks, []),
+          # The summary runs outside the agent's chain. Its context carries
+          # the agent's identity so callbacks and spans attribute the call to
+          # the conversation and user request that triggered it.
+          custom_context: Middleware.side_chain_context(state)
         })
 
       # Run summarization

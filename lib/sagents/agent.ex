@@ -813,9 +813,9 @@ defmodule Sagents.Agent do
   """
   @spec execute(t(), State.t(), keyword()) :: execute_result()
   def execute(%Agent{} = agent, %State{} = state, opts \\ []) do
-    # Ensure agent_id is set in state (library handles this automatically)
     state =
-      %{state | agent_id: agent.agent_id}
+      agent
+      |> put_identity(state)
       |> put_user_request_seq(opts)
 
     # Messages inserted by a tool's expansion and the canonical messages that
@@ -828,6 +828,21 @@ defmodule Sagents.Agent do
 
   # `:user_request_seq` sets the number this run's messages are stamped with.
   # Without it the state's own number is used.
+  # The library sets the agent's identity on the state at the start of a run,
+  # so the agent's chain and the chains middleware run on their own read the
+  # same values from the state.
+  defp put_identity(%Agent{} = agent, %State{} = state) do
+    put_conversation_id(agent, %State{state | agent_id: agent.agent_id})
+  end
+
+  # A conversation_id the host put in `tool_context` stands when the state
+  # carries none.
+  defp put_conversation_id(%Agent{} = agent, %State{conversation_id: nil} = state) do
+    %State{state | conversation_id: Map.get(agent.tool_context || %{}, :conversation_id)}
+  end
+
+  defp put_conversation_id(_agent, %State{} = state), do: state
+
   defp put_user_request_seq(%State{} = state, opts) do
     case Keyword.get(opts, :user_request_seq) do
       seq when is_integer(seq) and seq >= 0 ->
@@ -953,9 +968,9 @@ defmodule Sagents.Agent do
   """
   @spec resume(t(), State.t(), any(), keyword()) :: execute_result()
   def resume(%Agent{} = agent, %State{} = state, resume_data, opts \\ []) do
-    # Ensure agent_id is set in state (library handles this automatically)
     state =
-      %{state | agent_id: agent.agent_id}
+      agent
+      |> put_identity(state)
       |> put_user_request_seq(opts)
 
     result =
@@ -1283,6 +1298,7 @@ defmodule Sagents.Agent do
   # switch, the previous chain's `mode_state`, so the `:max_runs` budget spans
   # both chains.
   defp build_chain_impl(agent, messages, state, callbacks, run) do
+    state = put_conversation_id(agent, state)
     active = AbilitySets.active(agent, state)
     effective = AbilitySets.effective(agent, active)
 
@@ -1309,28 +1325,24 @@ defmodule Sagents.Agent do
             # First-class scope channel: tool functions read `context.scope`. If
             # tool_context contained `:scope`, it's overridden here.
             scope: agent.scope,
-            # First-class agent identity channel: tool functions read
-            # `context.agent_id` to publish events back through their
-            # AgentServer (e.g. `Sagents.AgentServer.publish_event_from/2`).
-            agent_id: state.agent_id,
-            # The user request this run belongs to. Tools read
-            # `context.user_request_seq`; AgentServer's callbacks read it from
-            # the chain to stamp messages as they arrive.
-            user_request_seq: state.user_request_seq,
-            # Identity and grouping keys LangChain's OpenTelemetry layer reads to
-            # populate `gen_ai.agent.name` and `gen_ai.conversation.id`. They also
-            # give tools a supported way to know which agent and conversation they
-            # are running in without the caller threading it through tool_context.
-            # A conversation_id the host put in tool_context stands when the
-            # state carries none.
+            # Identity key LangChain's OpenTelemetry layer reads to populate
+            # `gen_ai.agent.name`.
             agent_name: agent.name,
-            conversation_id:
-              state.conversation_id || Map.get(agent.tool_context || %{}, :conversation_id),
             # Reserved LangChain key: a flat attribute map applied to every span
             # this agent produces.
             otel_attributes: otel_attributes(agent, active)
           }
           |> put_ability_sets_context(agent, active, run)
+          # `agent_id`, `conversation_id` and `user_request_seq` come from the
+          # state, through the same helper middleware use for the chains they
+          # run themselves, so every chain of a run carries the same identity.
+          # Tools read `context.agent_id` to publish events back through their
+          # AgentServer, and `context.user_request_seq` to attribute work to
+          # the user request. AgentServer's callbacks read `user_request_seq`
+          # from the chain to stamp messages as they arrive. LangChain's
+          # OpenTelemetry layer reads `conversation_id` for
+          # `gen_ai.conversation.id`.
+          |> then(&Middleware.side_chain_context(state, &1))
         )
     }
 

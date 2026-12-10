@@ -40,6 +40,13 @@ defmodule Sagents.Middleware.SummarizationTest do
       assert config.messages_to_keep == 10
       assert config.token_counter.([]) == 1000
     end
+
+    test "callbacks default to none and are kept when given" do
+      assert {:ok, %{callbacks: []}} = Summarization.init([])
+
+      handler = %{on_llm_token_usage: fn _chain, _usage -> :ok end}
+      assert {:ok, %{callbacks: [^handler]}} = Summarization.init(callbacks: [handler])
+    end
   end
 
   describe "before_model/2" do
@@ -285,6 +292,105 @@ defmodule Sagents.Middleware.SummarizationTest do
   end
 
   describe "summarization execution" do
+    test "registers callbacks on the summary chain", %{agent_id: agent_id} do
+      usage = LangChain.TokenUsage.new!(%{input: 500, output: 40})
+
+      stub(ChatOpenAI, :call, fn _model, _messages, _tools ->
+        {:ok,
+         [
+           Message.new_assistant!(%{
+             content: "Summary of the earlier conversation",
+             metadata: %{usage: usage}
+           })
+         ]}
+      end)
+
+      test_pid = self()
+
+      handler = %{
+        on_message_processed: fn _chain, message -> send(test_pid, {:processed, message}) end,
+        on_llm_token_usage: fn _chain, usage -> send(test_pid, {:usage, usage}) end
+      }
+
+      {:ok, config} =
+        Summarization.init(
+          model: ChatOpenAI.new!(%{model: "gpt-4", stream: false}),
+          messages_to_keep: 2,
+          max_tokens_before_summary: 100,
+          token_counter: fn _msgs -> 1_000 end,
+          callbacks: [handler]
+        )
+
+      state = State.new!(%{agent_id: agent_id, messages: over_threshold_conversation()})
+
+      assert {:ok, %State{}} = Summarization.before_model(state, config)
+
+      assert_received {:processed, %Message{role: :assistant} = processed}
+
+      assert ContentPart.parts_to_string(processed.content) ==
+               "Summary of the earlier conversation"
+
+      assert_received {:usage, ^usage}
+      refute_received {:processed, _}
+    end
+
+    test "the summary chain carries the agent's identity in custom_context", %{
+      agent_id: agent_id
+    } do
+      stub(ChatOpenAI, :call, fn _model, _messages, _tools ->
+        {:ok, [Message.new_assistant!("Summary of the earlier conversation")]}
+      end)
+
+      test_pid = self()
+
+      handler = %{
+        on_message_processed: fn chain, _message ->
+          send(test_pid, {:custom_context, chain.custom_context})
+        end
+      }
+
+      {:ok, config} =
+        Summarization.init(
+          model: ChatOpenAI.new!(%{model: "gpt-4", stream: false}),
+          messages_to_keep: 2,
+          max_tokens_before_summary: 100,
+          token_counter: fn _msgs -> 1_000 end,
+          callbacks: [handler]
+        )
+
+      state =
+        State.new!(%{
+          agent_id: agent_id,
+          conversation_id: "conv-77",
+          user_request_seq: 4,
+          messages: over_threshold_conversation()
+        })
+
+      assert {:ok, %State{}} = Summarization.before_model(state, config)
+
+      assert_received {:custom_context, context}
+      assert context.agent_id == agent_id
+      assert context.conversation_id == "conv-77"
+      assert context.user_request_seq == 4
+    end
+
+    test "callbacks are not called when under the threshold", %{agent_id: agent_id} do
+      test_pid = self()
+      handler = %{on_message_processed: fn _chain, msg -> send(test_pid, {:processed, msg}) end}
+
+      {:ok, config} =
+        Summarization.init(
+          model: ChatOpenAI.new!(%{model: "gpt-4", stream: false}),
+          max_tokens_before_summary: 1_000_000,
+          callbacks: [handler]
+        )
+
+      state = State.new!(%{agent_id: agent_id, messages: over_threshold_conversation()})
+
+      assert {:ok, ^state} = Summarization.before_model(state, config)
+      refute_received {:processed, _}
+    end
+
     test "replaces older messages with an LLM summary when over threshold", %{agent_id: agent_id} do
       stub(ChatOpenAI, :call, fn _model, _messages, _tools ->
         {:ok, [Message.new_assistant!("Summary of the earlier conversation")]}

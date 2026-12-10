@@ -170,6 +170,23 @@ defmodule Sagents.AgentTraceContextTest do
       assert ctx.conversation_id == "conv-3"
     end
 
+    # Middleware on a sub-agent reads its identity from the state, so a chain it
+    # runs on its own groups with the parent's conversation.
+    test "the sub-agent's state carries the parent's conversation_id" do
+      subagent =
+        SubAgent.new_from_config(
+          parent_agent_id: "parent-1",
+          instructions: "Do work",
+          agent_config: bare_agent(),
+          parent_trace: %{conversation_id: "conv-3"}
+        )
+
+      state = subagent.chain.custom_context.state
+
+      assert state.conversation_id == "conv-3"
+      assert state.agent_id == subagent.id
+    end
+
     test "the sub-agent's own attributes win over the parent's on collision" do
       subagent =
         SubAgent.new_from_config(
