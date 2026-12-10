@@ -58,6 +58,9 @@ defmodule Sagents.Agent do
   alias Sagents.ToolSearch
   alias LangChain.LangChainError
   alias LangChain.ChatModels.ChatAnthropic
+  alias LangChain.ChatModels.ChatReqLLM
+  # ChatReqLLM is compiled only when the optional req_llm dependency is present.
+  @compile {:no_warn_undefined, ChatReqLLM}
   alias LangChain.Message
   alias LangChain.Message.ContentPart
   alias LangChain.Message.ToolResult
@@ -227,8 +230,10 @@ defmodule Sagents.Agent do
     parts: the base prompt carrying the breakpoint, then the middleware system prompts.
     Conversations whose tools and base prompt match share the cached prefix, while middleware
     prompts can differ per user. Keep per-user text out of the base prompt, or each user gets
-    their own cache entry. Applies only when the model and every fallback model are
-    `ChatAnthropic`; with any other model the system prompt is sent as one content part.
+    their own cache entry. Applies only when the model and every fallback model send to
+    Anthropic's Messages API: `ChatAnthropic`, or `ChatReqLLM` with an Anthropic model
+    (`"anthropic:..."`, or an Anthropic model on Amazon Bedrock). With any other model the
+    system prompt is sent as one content part.
     Anthropic allows 4 breakpoints per request, counting the model's own `:cache_control`, and a
     breakpoint can't have a shorter TTL than one after it, so this TTL must be at least the
     model's. (default: `nil`, the system prompt is one content part)
@@ -1247,7 +1252,7 @@ defmodule Sagents.Agent do
        when is_binary(base) and base != "" do
     # Other providers reject or rewrite a multi-part system message, and fallback
     # models are sent the same messages.
-    if Enum.all?([agent.model | agent.fallback_models || []], &is_struct(&1, ChatAnthropic)) and
+    if Enum.all?([agent.model | agent.fallback_models || []], &anthropic_messages_api?/1) and
          String.starts_with?(prompt, base) do
       rest = binary_part(prompt, byte_size(base), byte_size(prompt) - byte_size(base))
 
@@ -1259,6 +1264,19 @@ defmodule Sagents.Agent do
   end
 
   defp system_content(_agent, prompt), do: prompt
+
+  # Models whose requests go to Anthropic's Messages API, which reads a cache
+  # breakpoint on a system content part. That is ChatAnthropic, and ChatReqLLM
+  # with an Anthropic model, directly or on Amazon Bedrock.
+  defp anthropic_messages_api?(%ChatAnthropic{}), do: true
+
+  # ChatReqLLM may not be compiled (see the @compile above). It is called through
+  # the struct's own module, which a ChatReqLLM struct guarantees is loaded, so
+  # Dialyzer doesn't flag a call to a module missing from the build.
+  defp anthropic_messages_api?(%module{model: model_spec}) when module == ChatReqLLM,
+    do: module.anthropic_model?(model_spec)
+
+  defp anthropic_messages_api?(_model), do: false
 
   # The chain is built for the ability set the state names: its system prompt,
   # tools and inherited middleware are that set's. `run` carries, after a

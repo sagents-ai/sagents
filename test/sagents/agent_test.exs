@@ -7,6 +7,7 @@ defmodule Sagents.AgentTest do
   alias Sagents.{Agent, Middleware, State}
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.ChatModels.ChatOpenAI
+  alias LangChain.ChatModels.ChatReqLLM
   alias LangChain.Message
   alias LangChain.Message.ToolCall
   alias LangChain.Message.ToolResult
@@ -506,6 +507,71 @@ defmodule Sagents.AgentTest do
                system_message(agent)
 
       refute options[:cache_control]
+    end
+
+    test "puts the breakpoint on the base prompt for a ChatReqLLM Anthropic model" do
+      for spec <- [
+            "anthropic:claude-sonnet-4-5",
+            "amazon_bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+          ] do
+        agent = cached_agent(%{model: ChatReqLLM.new!(%{model: spec})})
+
+        assert %Message{content: [base, rest]} = system_message(agent)
+        assert base.content == "Shared instructions"
+        assert base.options[:cache_control] == @cache_control
+        assert rest.content == "\n\nPrompt from per-user"
+        refute rest.options[:cache_control]
+      end
+    end
+
+    test "puts the breakpoint on the base prompt with ChatAnthropic and ChatReqLLM Anthropic fallbacks" do
+      agent =
+        cached_agent(%{
+          fallback_models: [ChatReqLLM.new!(%{model: "anthropic:claude-haiku-4-5"})]
+        })
+
+      assert %Message{content: [%{options: options}, _rest]} = system_message(agent)
+      assert options[:cache_control] == @cache_control
+    end
+
+    test "sends one content part without a breakpoint for a ChatReqLLM non-Anthropic model" do
+      agent = cached_agent(%{model: ChatReqLLM.new!(%{model: "openai:gpt-4o"})})
+
+      assert %Message{
+               content: [
+                 %{content: "Shared instructions\n\nPrompt from per-user", options: options}
+               ]
+             } =
+               system_message(agent)
+
+      refute options[:cache_control]
+    end
+
+    test "sends one content part without a breakpoint when a ChatReqLLM fallback isn't Anthropic" do
+      agent =
+        cached_agent(%{fallback_models: [ChatReqLLM.new!(%{model: "google:gemini-2.5-flash"})]})
+
+      assert %Message{content: [%{options: options}]} = system_message(agent)
+      refute options[:cache_control]
+    end
+
+    test "places the breakpoint on the base prompt's block in the req_llm Anthropic request" do
+      agent = cached_agent(%{model: ChatReqLLM.new!(%{model: "anthropic:claude-sonnet-4-5"})})
+      {:ok, chain} = Agent.build_chain(agent, [], State.new!(), nil)
+
+      context =
+        chain.messages
+        |> Enum.flat_map(&ChatReqLLM.message_to_req_llm_messages/1)
+        |> ReqLLM.Context.new()
+
+      assert %{system: [base, rest]} =
+               ReqLLM.Providers.Anthropic.Context.encode_request(context, %{
+                 model: "claude-sonnet-4-5"
+               })
+
+      assert %{type: "text", text: "Shared instructions", cache_control: @cache_control} = base
+      assert %{type: "text", text: "\n\nPrompt from per-user"} = rest
+      refute Map.has_key?(rest, :cache_control)
     end
 
     test "puts the breakpoint on the base prompt in the active ability set's prompt" do

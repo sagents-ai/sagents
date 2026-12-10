@@ -916,7 +916,7 @@ Agent.new!(%{
 })
 ```
 
-Keep the base prompt identical for everyone and put per-user or per-tenant text in a middleware's `system_prompt/1`, which comes after the breakpoint. Conversations whose tools and base prompt match then share the cached prefix. It applies only when the model and every fallback model are `ChatAnthropic`.
+Keep the base prompt identical for everyone and put per-user or per-tenant text in a middleware's `system_prompt/1`, which comes after the breakpoint. Conversations whose tools and base prompt match then share the cached prefix. It applies only when the model and every fallback model are `ChatAnthropic`, or `ChatReqLLM` with an Anthropic model (`"anthropic:..."`, or an Anthropic model on Amazon Bedrock).
 
 ### User Context via `before_model` (Recommended)
 
