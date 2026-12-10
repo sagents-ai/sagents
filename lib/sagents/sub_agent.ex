@@ -105,6 +105,7 @@ defmodule Sagents.SubAgent do
   require Logger
 
   alias __MODULE__
+  alias Sagents.Agent
   alias Sagents.AgentUtils
   alias Sagents.Middleware.HumanInTheLoop
   alias Sagents.Middleware.ProcessContext
@@ -267,7 +268,7 @@ defmodule Sagents.SubAgent do
     instructions = Keyword.fetch!(opts, :instructions)
     initial_messages = Keyword.get(opts, :initial_messages, [])
 
-    system_messages = build_initial_messages(agent_config.assembled_system_prompt)
+    system_messages = Agent.system_messages(agent_config, agent_config.assembled_system_prompt)
     user_message = Message.new_user!(instructions)
     messages = system_messages ++ initial_messages ++ [user_message]
 
@@ -326,7 +327,9 @@ defmodule Sagents.SubAgent do
     instructions = Keyword.fetch!(opts, :instructions)
     initial_messages = Keyword.get(opts, :initial_messages, [])
 
-    system_messages = build_initial_messages(compiled_agent.assembled_system_prompt)
+    system_messages =
+      Agent.system_messages(compiled_agent, compiled_agent.assembled_system_prompt)
+
     user_message = Message.new_user!(instructions)
     messages = system_messages ++ initial_messages ++ [user_message]
 
@@ -880,13 +883,6 @@ defmodule Sagents.SubAgent do
 
   ## Private Helper Functions
 
-  defp build_initial_messages(system_prompt)
-       when is_binary(system_prompt) and system_prompt != "" do
-    [Message.new_system!(system_prompt)]
-  end
-
-  defp build_initial_messages(_system_prompt), do: []
-
   # Extract interrupt_on configuration from middleware list
   defp extract_interrupt_on_from_middleware(middleware) when is_list(middleware) do
     Enum.find_value(middleware, %{}, fn
@@ -1049,6 +1045,8 @@ defmodule Sagents.SubAgent do
       # the parent agent.
       field :max_retry_count, :integer, virtual: true
       field :max_refusal_count, :integer, virtual: true
+      # See Agent :system_prompt_cache_control. Not inherited from the parent agent.
+      field :system_prompt_cache_control, :any, virtual: true
       # See SubAgent.suppress_debug_events. When true, this sub-agent type
       # publishes none of its events on the parent's :debug channel.
       field :suppress_debug_events, :boolean, default: false
@@ -1071,6 +1069,7 @@ defmodule Sagents.SubAgent do
             max_runs: integer() | nil,
             max_retry_count: integer() | nil,
             max_refusal_count: integer() | nil,
+            system_prompt_cache_control: true | map() | nil,
             suppress_debug_events: boolean()
           }
 
@@ -1093,6 +1092,7 @@ defmodule Sagents.SubAgent do
         :max_runs,
         :max_retry_count,
         :max_refusal_count,
+        :system_prompt_cache_control,
         :suppress_debug_events
       ])
       |> validate_required([:name, :description, :tools])
@@ -1105,6 +1105,7 @@ defmodule Sagents.SubAgent do
       |> validate_length(:display_text, min: 1, max: 200)
       |> validate_number(:max_retry_count, greater_than: 0)
       |> validate_number(:max_refusal_count, greater_than: 0)
+      |> Agent.validate_system_prompt_cache_control()
       |> validate_tools()
       |> validate_until_tool()
       |> validate_prompt_source()
@@ -1517,7 +1518,7 @@ defmodule Sagents.SubAgent do
     base_system_prompt = compose_child_system_prompt(config)
 
     # Create the agent with explicit middleware (replace defaults to avoid duplication)
-    Sagents.Agent.new!(
+    Agent.new!(
       %{
         model: model,
         base_system_prompt: base_system_prompt,
@@ -1525,7 +1526,8 @@ defmodule Sagents.SubAgent do
         middleware: middleware,
         max_runs: config.max_runs,
         max_retry_count: config.max_retry_count,
-        max_refusal_count: config.max_refusal_count
+        max_refusal_count: config.max_refusal_count,
+        system_prompt_cache_control: config.system_prompt_cache_control
       },
       replace_default_middleware: true
     )
