@@ -1069,7 +1069,7 @@ defmodule Sagents.SubAgent do
             max_runs: integer() | nil,
             max_retry_count: integer() | nil,
             max_refusal_count: integer() | nil,
-            system_prompt_cache_control: boolean() | map() | nil,
+            system_prompt_cache_control: true | map() | nil,
             suppress_debug_events: boolean()
           }
 
