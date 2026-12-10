@@ -2,8 +2,11 @@ defmodule Sagents.Middleware.ConversationTitleIntegrationTest do
   use Sagents.BaseCase, async: false
   use Mimic
 
+  import ExUnit.CaptureLog
+
   alias Sagents.{Agent, AgentServer, State}
   alias Sagents.Middleware.ConversationTitle
+  alias Sagents.Middleware.ProcessContext
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.Message
   alias LangChain.Message.ContentPart
@@ -34,10 +37,183 @@ defmodule Sagents.Middleware.ConversationTitleIntegrationTest do
         agent_id: agent_id,
         model: mock_model(),
         base_system_prompt: "Test agent",
-        middleware: [{ConversationTitle, middleware_config}]
+        middleware:
+          Keyword.get(opts, :middleware_before, []) ++
+            [{ConversationTitle, middleware_config}]
       },
       replace_default_middleware: true
     )
+  end
+
+  defp start_server!(agent) do
+    {:ok, server_pid} =
+      AgentServer.start_link(
+        agent: agent,
+        name: AgentServer.get_name(agent.agent_id),
+        pubsub: {Phoenix.PubSub, :langchain_pubsub}
+      )
+
+    server_pid
+  end
+
+  describe "title chain identity" do
+    test "the title chain's custom_context carries the agent's identity" do
+      test_pid = self()
+
+      handler = %{
+        on_message_processed: fn chain, _message ->
+          send(test_pid, {:title_context, chain.custom_context})
+        end
+      }
+
+      agent = create_agent_with_title_middleware(callbacks: [handler])
+
+      {:ok, _server_pid} =
+        AgentServer.start_link(
+          agent: agent,
+          name: AgentServer.get_name(agent.agent_id),
+          pubsub: {Phoenix.PubSub, :langchain_pubsub},
+          conversation_id: "conv-title-1"
+        )
+
+      AgentServer.subscribe(agent.agent_id)
+
+      expect(ChatAnthropic, :call, 2, fn _model, messages, _tools ->
+        case List.last(messages) do
+          %Message{content: [%ContentPart{content: "What's the weather today?"}]} ->
+            {:ok, [Message.new_assistant!("The weather is balmy and icky.")]}
+
+          _title_request ->
+            {:ok, [Message.new_assistant!("Asking about the weather")]}
+        end
+      end)
+
+      :ok =
+        AgentServer.add_message(agent.agent_id, Message.new_user!("What's the weather today?"))
+
+      assert_receive {:agent, {:conversation_title_generated, _title, _agent_id}}, 500
+      assert_received {:title_context, context}
+
+      [user_message] =
+        agent.agent_id
+        |> AgentServer.get_state()
+        |> Map.fetch!(:messages)
+        |> Enum.filter(&(&1.role == :user))
+
+      assert context.agent_id == agent.agent_id
+      assert context.conversation_id == "conv-title-1"
+      assert context.user_request_seq >= 1
+      assert context.user_request_seq == user_message.metadata[:user_request_seq]
+    end
+  end
+
+  describe "title task process context" do
+    test "the title chain runs with the agent's ProcessContext" do
+      test_pid = self()
+      Process.put(:title_test_tenant, "tenant-42")
+
+      # ProcessContext captures :title_test_tenant here, in the caller.
+      agent =
+        create_agent_with_title_middleware(
+          middleware_before: [{ProcessContext, keys: [:title_test_tenant]}]
+        )
+
+      start_server!(agent)
+      AgentServer.subscribe(agent.agent_id)
+
+      expect(ChatAnthropic, :call, 2, fn _model, messages, _tools ->
+        case List.last(messages) do
+          %Message{content: [%ContentPart{content: "What's the weather today?"}]} ->
+            {:ok, [Message.new_assistant!("The weather is balmy and icky.")]}
+
+          _title_request ->
+            send(test_pid, {:title_tenant, Process.get(:title_test_tenant)})
+            {:ok, [Message.new_assistant!("Asking about the weather")]}
+        end
+      end)
+
+      :ok =
+        AgentServer.add_message(agent.agent_id, Message.new_user!("What's the weather today?"))
+
+      assert_receive {:agent, {:conversation_title_generated, _title, _agent_id}}, 500
+      assert_received {:title_tenant, "tenant-42"}
+    end
+  end
+
+  describe "title generation failure" do
+    # The task reports a failure to the AgentServer, which routes it to
+    # handle_message/3. Tracing the server's mailbox shows the message arriving
+    # there, rather than in the agent's execution task that ran before_model.
+    # The server is linked to the test process, so the trace ends with the test.
+    defp trace_server_receives(server_pid) do
+      :erlang.trace(server_pid, true, [:receive])
+    end
+
+    test "a crash in the title model reaches the AgentServer" do
+      agent = create_agent_with_title_middleware()
+      server_pid = start_server!(agent)
+      trace_server_receives(server_pid)
+
+      expect(ChatAnthropic, :call, 2, fn _model, messages, _tools ->
+        case List.last(messages) do
+          %Message{content: [%ContentPart{content: "What's the weather today?"}]} ->
+            {:ok, [Message.new_assistant!("The weather is balmy and icky.")]}
+
+          _title_request ->
+            throw(:title_model_crashed)
+        end
+      end)
+
+      log =
+        capture_log(fn ->
+          :ok =
+            AgentServer.add_message(
+              agent.agent_id,
+              Message.new_user!("What's the weather today?")
+            )
+
+          assert_receive {:trace, ^server_pid, :receive,
+                          {:middleware_message, ConversationTitle,
+                           {:title_generation_failed, {:throw, :title_model_crashed}}}},
+                         1_000
+
+          # Synchronous call: handle_message/3 has run once this returns.
+          state = AgentServer.get_state(agent.agent_id)
+          assert State.get_metadata(state, "conversation_title") == nil
+        end)
+
+      assert log =~ "Title generation failed"
+    end
+
+    test "an exception building the title chain reaches the AgentServer" do
+      # Not a chat model struct, so TextToTitleChain.new!/1 raises in the task.
+      agent = create_agent_with_title_middleware(chat_model: :not_a_chat_model)
+      server_pid = start_server!(agent)
+      trace_server_receives(server_pid)
+
+      stub(ChatAnthropic, :call, fn _model, _messages, _tools ->
+        {:ok, [Message.new_assistant!("The weather is balmy and icky.")]}
+      end)
+
+      log =
+        capture_log(fn ->
+          :ok =
+            AgentServer.add_message(
+              agent.agent_id,
+              Message.new_user!("What's the weather today?")
+            )
+
+          assert_receive {:trace, ^server_pid, :receive,
+                          {:middleware_message, ConversationTitle,
+                           {:title_generation_failed, %LangChain.LangChainError{}}}},
+                         1_000
+
+          state = AgentServer.get_state(agent.agent_id)
+          assert State.get_metadata(state, "conversation_title") == nil
+        end)
+
+      assert log =~ "Title generation failed"
+    end
   end
 
   describe "middleware integration with AgentServer" do

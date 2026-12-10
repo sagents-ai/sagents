@@ -736,6 +736,46 @@ defmodule Sagents.Middleware do
   end
 
   @doc """
+  The `custom_context` for a chain a middleware runs on its own, outside the
+  agent's chain, such as the title chain of `Sagents.Middleware.ConversationTitle`
+  or the summary chain of `Sagents.Middleware.Summarization`.
+
+  It carries the same identity keys as the agent's chain, taken from the state:
+
+  - `:agent_id` - the agent the state belongs to. Within a sub-agent this is
+    the sub-agent's own id.
+  - `:conversation_id` - the conversation, or `nil` when the agent has none.
+    LangChain's OpenTelemetry layer reads it for `gen_ai.conversation.id`.
+  - `:user_request_seq` - the user request the work belongs to (`0` outside
+    `Sagents.AgentServer`).
+
+  A callback registered on the side chain reads them from `chain.custom_context`
+  the same way it would on the agent's chain, so token usage and spans are
+  attributed to the conversation and user request that caused them.
+
+  `extra` holds any other entries for the chain's `custom_context`. The
+  identity keys win over the same keys in `extra`, so a caller cannot
+  attribute a call to another agent or request by accident.
+
+  ## Example
+
+      summarizer =
+        SummarizeConversationChain.new!(%{
+          llm: model,
+          callbacks: config.callbacks,
+          custom_context: Sagents.Middleware.side_chain_context(state)
+        })
+  """
+  @spec side_chain_context(State.t(), map()) :: map()
+  def side_chain_context(%State{} = state, extra \\ %{}) when is_map(extra) do
+    Map.merge(extra, %{
+      agent_id: state.agent_id,
+      conversation_id: state.conversation_id,
+      user_request_seq: state.user_request_seq
+    })
+  end
+
+  @doc """
   Apply before_model hook from middleware.
 
   ## Parameters

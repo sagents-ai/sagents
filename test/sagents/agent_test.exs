@@ -683,6 +683,32 @@ defmodule Sagents.AgentTest do
       assert Enum.at(result_state.messages, 1).role == :assistant
     end
 
+    test "puts a tool_context conversation_id on a state that has none" do
+      {:ok, agent} =
+        Agent.new(
+          %{model: mock_model(), tool_context: %{conversation_id: "from-host"}},
+          replace_default_middleware: true
+        )
+
+      state = State.new!(%{messages: [Message.new_user!("Hello")]})
+
+      assert {:ok, result_state} = Agent.execute(agent, state)
+      assert result_state.conversation_id == "from-host"
+    end
+
+    test "keeps the state's own conversation_id over the tool_context's" do
+      {:ok, agent} =
+        Agent.new(
+          %{model: mock_model(), tool_context: %{conversation_id: "from-host"}},
+          replace_default_middleware: true
+        )
+
+      state = State.new!(%{conversation_id: "conv-1", messages: [Message.new_user!("Hello")]})
+
+      assert {:ok, result_state} = Agent.execute(agent, state)
+      assert result_state.conversation_id == "conv-1"
+    end
+
     test "applies before_model hooks in order" do
       {:ok, agent} =
         Agent.new(%{

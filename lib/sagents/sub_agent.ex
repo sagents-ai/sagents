@@ -387,7 +387,10 @@ defmodule Sagents.SubAgent do
         agent_id: sub_agent_id,
         metadata: parent_metadata,
         runtime: parent_runtime,
-        user_request_seq: user_request_seq
+        user_request_seq: user_request_seq,
+        # The sub-agent works within the parent's conversation, so chains a
+        # middleware runs on the sub-agent's state group with it too.
+        conversation_id: Map.get(parent_trace, :conversation_id)
       })
 
     # Merge parent_tool_context into custom_context (same pattern as
