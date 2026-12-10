@@ -60,7 +60,6 @@ defmodule Sagents.Agent do
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.ChatModels.ChatReqLLM
   # ChatReqLLM is compiled only when the optional req_llm dependency is present.
-  # It is called only on a ChatReqLLM struct, which can't exist without it.
   @compile {:no_warn_undefined, ChatReqLLM}
   alias LangChain.Message
   alias LangChain.Message.ContentPart
@@ -1271,8 +1270,11 @@ defmodule Sagents.Agent do
   # with an Anthropic model, directly or on Amazon Bedrock.
   defp anthropic_messages_api?(%ChatAnthropic{}), do: true
 
-  defp anthropic_messages_api?(%{__struct__: ChatReqLLM, model: model_spec}),
-    do: ChatReqLLM.anthropic_model?(model_spec)
+  # ChatReqLLM may not be compiled (see the @compile above). It is called through
+  # the struct's own module, which a ChatReqLLM struct guarantees is loaded, so
+  # Dialyzer doesn't flag a call to a module missing from the build.
+  defp anthropic_messages_api?(%module{model: model_spec}) when module == ChatReqLLM,
+    do: module.anthropic_model?(model_spec)
 
   defp anthropic_messages_api?(_model), do: false
 
