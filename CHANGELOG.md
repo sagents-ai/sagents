@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.21.8
+
+Two things in this release: Anthropic conversations can share a cached system prompt, and the chains that `ConversationTitle` and `Summarization` run on their own can now be metered and traced. With the new `:system_prompt_cache_control` option, the base system prompt carries its own prompt cache breakpoint. Conversations with the same tools and base prompt then reuse one cached prefix, while middleware prompts still differ per user. The title and summary chains now carry the agent's `agent_id`, `conversation_id` and `user_request_seq`, and `Summarization` accepts `:callbacks`. A host can attribute those models' token usage and spans to the conversation and user request that caused them.
+
+**No breaking changes.** No code changes are needed.
+
+### Upgrading from v0.21.7 - v0.21.8
+
+- sagents now requires `langchain` 0.17.0 or later, the first release where the title and summary chains take a `custom_context`. Run `mix deps.update langchain` if your lock file has an older version.
+- `:system_prompt_cache_control` is opt-in. Unless you set it, the system prompt is sent as before.
+- When the state has no `conversation_id`, the state that `Agent.execute/3` and `Agent.resume/4` return now carries the `:conversation_id` from the agent's `tool_context`. A sub-agent's state carries its parent's `conversation_id`. The field is virtual, so this changes nothing that is persisted.
+- The conversation title task now runs with the agent's `Sagents.Middleware.ProcessContext`, so any context your `ProcessContext` applies (OpenTelemetry, Sentry, tenancy) is also applied in that task.
+- A failed title now logs a "Title generation failed" warning. Before, the failure was dropped without one.
+
+### Added
+- `:system_prompt_cache_control` attribute on `Agent.new/2` and `SubAgent.Config`. It takes `true` or a `cache_control` map, and puts a prompt cache breakpoint after `base_system_prompt`, with the middleware system prompts after it. It applies only when the model and every fallback model send to Anthropic's Messages API. See "Sharing the Cached Prompt Across Conversations" in `docs/middleware.md`. https://github.com/sagents-ai/sagents/pull/257
+- `:system_prompt_cache_control` also applies to `ChatReqLLM` models that reach Anthropic, including Anthropic models on Amazon Bedrock. https://github.com/sagents-ai/sagents/pull/259
+- `Sagents.Middleware.Summarization` accepts `:callbacks`, which are attached to the summary chain. On the default middleware stack, pass them through `Agent.new/2`'s `summarization_opts`. https://github.com/sagents-ai/sagents/pull/260
+- `Sagents.Middleware.side_chain_context/2` builds the `custom_context` for a chain a middleware runs on its own, with the same identity keys as the agent's chain. https://github.com/sagents-ai/sagents/pull/260
+- The `ConversationTitle` and `Summarization` chains set `custom_context` to the agent's `agent_id`, `conversation_id` and `user_request_seq`. A title is attributed to the user request that triggered it. https://github.com/sagents-ai/sagents/pull/260
+
+### Changed
+- `Agent.execute/3` and `Agent.resume/4` put a `tool_context` `:conversation_id` on a state that has none, so middleware and the agent's chain read the same value. A sub-agent's state carries its parent's `conversation_id`. https://github.com/sagents-ai/sagents/pull/260
+- The title task applies the agent's `ProcessContext`, so its spans join the agent's trace. https://github.com/sagents-ai/sagents/pull/260
+- Updated dependencies, including `langchain` 0.17.0, `ecto` 3.15.0, `phoenix` 1.8.18, `phoenix_pubsub` 2.4.1, `plug` 1.20.5 and `req_llm` 1.32.0, resolving reported CVE listings. https://github.com/sagents-ai/sagents/pull/260
+
+### Fixed
+- A failed or crashed title generation now reaches `ConversationTitle.handle_message/3` through the AgentServer. Before, it was sent to the agent's execution task and lost. https://github.com/sagents-ai/sagents/pull/260
+
 ## v0.21.7
 
 The model can now title each sub-agent it starts. While a sub-agent runs, its `task` call shows a short label such as "Investigate DESKTOP-01 state" instead of "Running task", so several sub-agents started in one turn can be told apart. Approval prompts raised inside a sub-agent carry the same label.
