@@ -50,7 +50,7 @@ defmodule Sagents.Middleware.Summarization do
     Default: `[]`
 
   When the agent uses the default middleware stack, pass these through
-  `Agent.new/2`'s `summarization_opts`:
+  `Sagents.Agent.new/2`'s `summarization_opts`:
 
       Agent.new(attrs, summarization_opts: [callbacks: [handler]])
 
