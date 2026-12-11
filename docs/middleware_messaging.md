@@ -9,6 +9,7 @@ This guide explains the middleware messaging pattern in Sagents, which enables t
 - [Architecture](#architecture)
 - [Core Concepts](#core-concepts)
 - [Implementation Guide](#implementation-guide)
+- [Process Messages](#process-messages)
 - [API Reference](#api-reference)
 - [Examples](#examples)
 - [Best Practices](#best-practices)
@@ -32,6 +33,8 @@ All messages are routed through `AgentServer.notify_middleware/3`, which deliver
 **Async task results** — A middleware spawns a background task (e.g., title generation, embedding computation) and the task sends results back to the middleware for state updates.
 
 Both use cases share the same API and routing mechanism — the distinction is just who calls `notify_middleware/3`.
+
+A middleware can also receive messages that were not addressed to it, such as a PubSub broadcast. Those arrive through a separate callback, `handle_info/3`. See [Process Messages](#process-messages).
 
 ## External Notifications
 
@@ -408,6 +411,79 @@ end
 )
 ```
 
+## Process Messages
+
+`notify_middleware/3` is for a sender that knows which agent and which middleware it is talking to. Some senders do not. A `Phoenix.PubSub` broadcast goes to whichever processes subscribed, and a timer set with `Process.send_after/3` delivers the term it was given. Both arrive in the AgentServer's mailbox as ordinary process messages.
+
+Every process message the AgentServer does not handle itself is offered to the middleware through the optional `handle_info/3` callback. A middleware can subscribe the server to a topic and react when a broadcast arrives, instead of checking for a result on a timer.
+
+### Example: follow up when a job finishes
+
+```elixir
+defmodule MyApp.Middleware.JobWatcher do
+  @behaviour Sagents.Middleware
+
+  alias LangChain.Message
+  alias Sagents.AgentServer
+
+  @impl true
+  def on_server_start(state, _config) do
+    # Runs in the AgentServer process, so the server is the subscriber.
+    Phoenix.PubSub.subscribe(MyApp.PubSub, "agent_jobs:#{state.agent_id}")
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_info({:job_finished, job_id, summary}, state, _config) do
+    # A cast, so it is safe to call from inside the AgentServer.
+    AgentServer.queue_message_from_tool(
+      state.agent_id,
+      Message.new_user!("Job #{job_id} finished: #{summary}"),
+      display: :none
+    )
+
+    {:ok, state}
+  end
+end
+```
+
+Whatever runs the job broadcasts when it is done:
+
+```elixir
+Phoenix.PubSub.broadcast(
+  MyApp.PubSub,
+  "agent_jobs:#{agent_id}",
+  {:job_finished, job.id, job.summary}
+)
+```
+
+### Which middleware are called
+
+There is no registration step and a message has no addressee. Defining the callback is the opt-in, and a middleware takes a message by having a clause that matches it. No catch-all clause is needed. The server offers the message to each middleware in the agent's middleware order:
+
+| The middleware | What happens |
+| --- | --- |
+| Does not define `handle_info/3` | Skipped |
+| Defines it, and no clause matches the message | Skipped |
+| Returns `{:ok, state}` | The next middleware receives that state |
+| Returns `{:error, reason}` | Logged as an error, the state is unchanged, and the next middleware is still offered the message |
+| Returns anything else, or raises | Not caught. The AgentServer exits, as it does for `handle_message/3` |
+
+When several middleware match one message, all of them run. A message that no middleware takes is logged at debug level and dropped.
+
+The state the last middleware returns becomes the server's state, and each state a middleware returns is broadcast as the debug event `{:agent_state_update, middleware_id, updated_state}`, the same as for `handle_message/3`. A process message is not user activity, so it does not reset the inactivity timer.
+
+### Limits
+
+- **Handlers run in the AgentServer process.** Return quickly. Do not call an `AgentServer` function that is a `GenServer.call` to the same agent, such as `add_message/3` or `get_state/1`: a process cannot call itself. Casts such as `queue_message_from_tool/3` and `publish_event_from/2` are safe.
+- **State returned during a run does not last.** A run executes in its own task on a copy of the state, and the state it finishes with replaces the server's. A change returned from `handle_info/3` while the agent is `:running` is gone when the run ends. Act through side effects, carry what you need in the message, or read a changing fact from its source in `before_model/2`. The same is true of `handle_message/3`.
+- **Subscribe from the server process.** `on_server_start/2`, `handle_message/3` and `handle_info/3` run in the AgentServer. Tools, `before_model/2` and `after_model/2` run in the execution task, where `self()` is not the server and a subscription ends with the run.
+- **Subscribe to a topic once.** `Phoenix.PubSub` delivers a message once per subscription. If two middleware each subscribe the server to one topic, each of them is called twice for every broadcast.
+- **A subscription ends with the process.** `on_server_start/2` runs again when an agent restarts or moves to another node, so a subscription made there is made again. One made later is not, and a broadcast sent while no process was running is not delivered.
+- **Messages the server claims are never offered.** These are any `{reference, term}` tuple (read as the reply of the server's own task, so do not start a `Task.async/1` in a handler), `{:DOWN, ...}`, `{:EXIT, ...}`, `{:llm_deltas, _}`, `:inactivity_timeout`, `:shutdown_no_viewers`, presence diffs, and the `{:middleware_message, id, message}` envelope behind `notify_middleware/3`.
+- **Do not call `Process.monitor/1` from a middleware.** The server reads a `:DOWN` message it does not recognize as its execution task going down, and for any reason other than `:normal` puts the agent into `:error`.
+- **Sub-agents are not covered.** Only the AgentServer offers messages. A middleware running inside a sub-agent is not called.
+
 ## API Reference
 
 ### Middleware Behavior Callbacks
@@ -449,6 +525,25 @@ Handle messages sent from async tasks.
 - `{:error, reason}` - Message handling failed (error is logged but does not halt agent execution)
 
 **Note:** To broadcast events to subscribers, use `AgentServer.publish_event_from/2` from within the async task before sending the message, rather than attempting to broadcast from `handle_message/3`.
+
+#### `handle_info/3`
+
+```elixir
+@callback handle_info(message :: term(), State.t(), config :: map()) ::
+  {:ok, State.t()}
+  | {:error, reason :: term()}
+```
+
+Handle a process message that the AgentServer does not handle itself, such as a `Phoenix.PubSub` broadcast. A middleware takes a message by having a clause that matches it. See [Process Messages](#process-messages).
+
+**Parameters:**
+- `message` - The process message (any term)
+- `state` - Current agent state
+- `config` - Middleware configuration from `init/1`
+
+**Returns:**
+- `{:ok, state}` - Updated state
+- `{:error, reason}` - Message handling failed (error is logged but does not halt agent execution)
 
 #### `on_server_start/2`
 
@@ -529,6 +624,13 @@ Emitted when a task fails.
 #### `[:sagents, :middleware, :message, :received]`
 
 Emitted when AgentServer receives a middleware message.
+
+**Measurements:** `%{count: 1}`
+**Metadata:** `%{middleware_id: id, agent_id: string}`
+
+#### `[:sagents, :middleware, :info, :received]`
+
+Emitted once for each middleware that takes a process message through `handle_info/3`. A message no middleware takes emits nothing.
 
 **Measurements:** `%{count: 1}`
 **Metadata:** `%{middleware_id: id, agent_id: string}`
@@ -963,6 +1065,16 @@ end
 3. Ensure you're using `AgentServer.notify_middleware(agent_id, middleware_id, message)`
 4. Verify the AgentServer is still running (check with `AgentServer.get_status/1`)
 5. Check logs for any crashes in the AgentServer or task
+
+### Subscription Never Fires
+
+**Problem:** A middleware subscribed to a PubSub topic but `handle_info/3` is never called.
+
+**Solutions:**
+1. Subscribe from `on_server_start/2`, `handle_message/3` or `handle_info/3`, which run in the AgentServer process. A subscription made from a tool, `before_model/2` or `after_model/2` belongs to the execution task and ends with the run
+2. Check that a `handle_info/3` clause matches the exact shape of the broadcast message. A message no clause matches is skipped without an error
+3. Verify the topic the publisher broadcasts to is the topic the middleware subscribed to
+4. Check the message is not one the AgentServer handles itself (see [Limits](#limits))
 
 ### Events Not Broadcasting
 

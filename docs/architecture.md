@@ -143,6 +143,7 @@ Middleware implements the `Sagents.Middleware` behaviour:
 @callback before_model(state, config) :: {:ok, state} | {:interrupt, state, data}
 @callback after_model(state, config) :: {:ok, state} | {:interrupt, state, data}
 @callback handle_message(message, state, config) :: {:ok, state}
+@callback handle_info(message, state, config) :: {:ok, state}
 @callback on_server_start(state, config) :: {:ok, state}
 ```
 
