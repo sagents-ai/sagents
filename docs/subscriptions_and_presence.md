@@ -373,6 +373,10 @@ the next one. `:user_request_completed` carries the same report
 arrives before the `:status_changed` event that ends the run, so a UI can fold
 the finished user request's work away and re-enable input in one render.
 
+The generated `AgentLiveHelpers.handle_user_request_completed/2` handles it by
+re-reading the request's rows, which is when their `user_request_final` flags
+reach the screen.
+
 ### Shutdown event
 
 ```elixir

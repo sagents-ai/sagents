@@ -312,6 +312,14 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
              {:noreply, AgentLiveHelpers.handle_llm_deltas(socket, deltas)}
            end
 
+           def handle_info({:agent, _agent_id, {:display_message_saved, row}}, socket) do
+             {:noreply, AgentLiveHelpers.handle_display_message_saved(socket, row)}
+           end
+
+           def handle_info({:agent, _agent_id, {:user_request_completed, report}}, socket) do
+             {:noreply, AgentLiveHelpers.handle_user_request_completed(socket, report)}
+           end
+
            # Subscription recovery — required for crash and Horde-migration handling.
            def handle_info({:DOWN, ref, :process, _pid, reason}, socket) do
              {:noreply, AgentLiveHelpers.handle_publisher_down(socket, ref, reason)}
@@ -337,7 +345,8 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
       Key features of the generated helpers:
         - State management: init_agent_state/1, load_conversation/3, reset_conversation/1
         - Status change handlers (running, idle, cancelled, error, interrupted)
-        - Message handlers (LLM deltas, message complete, display messages)
+        - Message handlers (LLM deltas, message complete, display messages,
+          user request completed)
         - Tool execution handlers (identified, started, completed, failed)
         - Lifecycle handlers (title generated, agent shutdown)
 

@@ -128,14 +128,17 @@ defmodule <%= @context_module %>.DisplayMessage do
 
   ### Querying:
 
-  Always order by both timestamp and sequence:
+  Always order by timestamp, then sequence, then id:
 
       from m in DisplayMessage,
         where: m.conversation_id == ^conversation_id,
-        order_by: [asc: m.inserted_at, asc: m.sequence]
+        order_by: [asc: m.inserted_at, asc: m.sequence, asc: m.id]
 
-  This guarantees deterministic ordering even when multiple messages share
-  the same microsecond timestamp.
+  `sequence` orders the rows of one saved message, which can share a
+  timestamp. `id` breaks the remaining ties, between rows of different messages
+  saved in the same microsecond. Without it those rows come back in no fixed
+  order, and a page boundary between two of them can repeat one row and skip
+  the other.
 
   ### User requests:
 

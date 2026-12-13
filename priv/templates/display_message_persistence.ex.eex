@@ -28,7 +28,7 @@ defmodule <%= module %> do
       |> Enum.reduce_while({:ok, []}, fn {item, index}, {:ok, acc} ->
         # `sequence` is message-local. A message that yields several items
         # (thinking, then text, then tool calls) needs it to order them, since
-        # they are all inserted within the same microsecond and share a timestamp.
+        # they are inserted back to back and can share a timestamp.
         attrs = %{
           "message_type" => Atom.to_string(item.message_type),
           "content_type" => Atom.to_string(item.type),

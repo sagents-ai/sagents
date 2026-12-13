@@ -229,6 +229,7 @@ defmodule MyApp.Conversations do
   def append_display_message(scope, conversation_id, attrs)   # also sets last_message_at
   def append_text_message(scope, conversation_id, message_type, text)
   def load_display_messages(scope, conversation_id, opts \\ [])
+  def load_display_messages_page(scope, conversation_id, opts)   # keyset pages
 
   # User requests
   def complete_user_request(scope, conversation_id, attrs, final_row_ids)
@@ -381,6 +382,28 @@ def handle_params(%{"conversation_id" => id}, _uri, socket) do
    |> stream(:messages, messages, reset: true)}
 end
 ```
+
+`load_display_messages/3` returns the whole transcript. For a long
+conversation, show it a page at a time with `load_display_messages_page/3`:
+
+```elixir
+# The newest 50 rows
+%{messages: rows, more_before?: more?} =
+  MyApp.Conversations.load_display_messages_page(scope, id, limit: 50)
+
+# The 50 rows before the oldest row on screen, as the user scrolls up
+MyApp.Conversations.load_display_messages_page(scope, id,
+  before: oldest_row.id,
+  limit: 50
+)
+```
+
+Pages are cut at a cursor row (`before:`, `after:` or `around:` a display
+message id), not an offset, so rows written while the user is paging never
+shift a page. The result carries `more_before?` and `more_after?`, which say
+whether the conversation holds further rows on either side. Rows sort by
+`inserted_at`, then `sequence`, then `id`, an order with no ties, so a page
+boundary never repeats or skips a row.
 
 ## Serialization
 
