@@ -965,14 +965,24 @@ defmodule Sagents.Middleware do
   @spec apply_handle_info(term(), State.t(), Sagents.MiddlewareEntry.t()) ::
           {:ok, State.t()} | {:error, term()} | :skip
   def apply_handle_info(message, state, %MiddlewareEntry{module: module, config: config}) do
-    try do
-      module.handle_info(message, state, config)
-    rescue
-      error in [UndefinedFunctionError, FunctionClauseError] ->
-        case error do
-          %{module: ^module, function: :handle_info, arity: 3} -> :skip
-          _other -> reraise error, __STACKTRACE__
-        end
+    # Every message the AgentServer does not claim is offered to every
+    # middleware, and most middleware do not implement this callback. Calling
+    # a function a module does not export goes through the VM's error handler
+    # and raises, which costs microseconds per middleware per message. The
+    # export check is a table lookup. `init_middleware/1` has already called
+    # into the module, so it is loaded and the check cannot miss it.
+    if Code.ensure_loaded?(module) and function_exported?(module, :handle_info, 3) do
+      try do
+        module.handle_info(message, state, config)
+      rescue
+        error in FunctionClauseError ->
+          case error do
+            %{module: ^module, function: :handle_info, arity: 3} -> :skip
+            _other -> reraise error, __STACKTRACE__
+          end
+      end
+    else
+      :skip
     end
   end
 
