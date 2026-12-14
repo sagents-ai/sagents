@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.22.0
+
+Generated apps can show a long conversation a page at a time. The persistence generator adds `load_display_messages_page/3`, which loads display messages before, after or around a given row, for infinite scrolling. Rows now sort by `inserted_at`, then `sequence`, then `id`, so no two rows tie and a page boundary never repeats or skips a row. The generated LiveView helpers also keep the screen in step with the database in two cases they missed: the `user_request_final` flags set when a user request finishes, and rows an agent saves while the LiveView's subscription is down.
+
+**No breaking changes.** The library's own behavior is unchanged. Only the code `mix sagents.setup` and `mix sagents.gen.live_helpers` generate is different, so an existing app keeps working exactly as before after the dependency bump. Adopting the changes is opt-in and needs no database migration.
+
+### Upgrading from v0.21.x - v0.22.0
+
+Read
+[MIGRATION_PROMPT_v0.21.x_TO_v0.22.0.md](https://github.com/sagents-ai/sagents/blob/main/MIGRATION_PROMPT_v0.21.x_TO_v0.22.0.md).
+It is written to be handed to a coding agent, applies the changes to generated code you may have customized, and covers both apps that stream display message rows and apps that stream grouped items.
+
+- **Apply the conversations context changes first.** The other steps call the private `transcript_order/2` helper it adds.
+- **Add `handle_info` clauses** for `{:display_message_saved, row}` and `{:user_request_completed, report}` if your LiveView does not already route them to the helpers.
+- **A reload must set `:has_messages`.** The reload after a revived subscription can be the first thing to put rows on screen. If your own reload builds groups or other items, set the flag from what it streams.
+
+### Added
+- The generated conversations context has `load_display_messages_page/3`. It takes a `before:`, `after:` or `around:` display message id and a `:limit`, and returns `%{messages, more_before?, more_after?}`. The cursor query keeps a leading `inserted_at` bound so PostgreSQL can use the index. https://github.com/sagents-ai/sagents/pull/262
+- The generated conversations context has `load_user_request_display_messages/3`, which loads the rows of one user request. https://github.com/sagents-ai/sagents/pull/262
+- The generated `AgentLiveHelpers.handle_user_request_completed/2` re-reads the finished request's rows and updates them on screen, which is when their `user_request_final` flags appear. https://github.com/sagents-ai/sagents/pull/262
+- The generated `AgentSubscriberSession.handle_presence_diff_reporting/2` returns `{changes, revived_agent_ids}`. `handle_presence_diff/2` returns the same changes as before. https://github.com/sagents-ai/sagents/pull/262
+- `MIGRATION_PROMPT_v0.21.x_TO_v0.22.0.md` for applying the template changes to an existing app. https://github.com/sagents-ai/sagents/pull/262
+
+### Changed
+- Generated display message queries order by `inserted_at`, then `sequence`, then `id`, defined once in a private `transcript_order/2`. https://github.com/sagents-ai/sagents/pull/262
+- The generated `handle_display_message_saved/2` inserts the saved row into the stream instead of reloading the whole transcript. https://github.com/sagents-ai/sagents/pull/262
+- The generated `handle_presence_diff/2` in `AgentLiveHelpers` reloads the transcript when the diff revives the LiveView's own agent subscription. https://github.com/sagents-ai/sagents/pull/262
+- The generated `reload_messages_from_db/1` sets `:has_messages` from the rows it loads. https://github.com/sagents-ai/sagents/pull/262
+- `mix sagents.gen.live_helpers` prints the `handle_info` clauses for `:display_message_saved` and `:user_request_completed`. https://github.com/sagents-ai/sagents/pull/262
+- `docs/persistence.md` documents paging, and `docs/subscriptions_and_presence.md` and the README describe the `:user_request_completed` handler. https://github.com/sagents-ai/sagents/pull/262
+
+### Fixed
+- In generated LiveViews, the `user_request_final` flags reach a page that is already showing the request's rows. They are set by a bulk update that sends no row event, so they used to appear only after a reload. https://github.com/sagents-ai/sagents/pull/262
+- In generated LiveViews, rows an agent saved while the subscription was down appear when presence revives the subscription. https://github.com/sagents-ai/sagents/pull/262
+
 ## v0.21.8
 
 Two things in this release: Anthropic conversations can share a cached system prompt, and the chains that `ConversationTitle` and `Summarization` run on their own can now be metered and traced. With the new `:system_prompt_cache_control` option, the base system prompt carries its own prompt cache breakpoint. Conversations with the same tools and base prompt then reuse one cached prefix, while middleware prompts still differ per user. The title and summary chains now carry the agent's `agent_id`, `conversation_id` and `user_request_seq`, and `Summarization` accepts `:callbacks`. A host can attribute those models' token usage and spans to the conversation and user request that caused them.
