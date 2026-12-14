@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.22.1
+
+Middleware can now receive process messages sent to the AgentServer. A middleware that subscribes the server to a `Phoenix.PubSub` topic in `on_server_start/2` gets each broadcast in the new optional `handle_info/3` callback, so it can react when work finishes instead of polling for it. The AgentServer also no longer mistakes another process's task reply or `:DOWN` message for its own run's. Middleware can use `Task.async/1` and `Process.monitor/1` inside the server, and their messages arrive in `handle_info/3`.
+
+**No breaking changes.** No code changes are needed.
+
+### Upgrading from v0.22.0 - v0.22.1
+
+- `handle_info/3` is optional. Middleware that do not define it behave as before, and a message no middleware takes is still logged at debug level and dropped.
+- A `:DOWN` message the server does not recognize no longer puts the agent into `:error`. Only the agent's own execution task going down does.
+
+### Added
+- Optional `Sagents.Middleware.handle_info/3` callback. Process messages the AgentServer does not handle itself, such as `Phoenix.PubSub` broadcasts, are offered to every middleware with a matching clause, in middleware order. See "Process Messages" in `docs/middleware_messaging.md`. https://github.com/sagents-ai/sagents/pull/258
+- `[:sagents, :middleware, :info, :received]` telemetry event, emitted for each middleware that takes a process message. https://github.com/sagents-ai/sagents/pull/258
+
+### Fixed
+- The AgentServer treated any `{reference, term}` message as its execution task's result, and any unrecognized `:DOWN` as the task crashing. A reply from a `Task.async/1` or a `:DOWN` from a `Process.monitor/1` started inside the server could crash it, or end a run in flight with `:error`. Both are now matched to the task's own reference, and other replies and `:DOWN` messages go to middleware through `handle_info/3`. https://github.com/sagents-ai/sagents/pull/263
+
 ## v0.22.0
 
 Generated apps can show a long conversation a page at a time. The persistence generator adds `load_display_messages_page/3`, which loads display messages before, after or around a given row, for infinite scrolling. Rows now sort by `inserted_at`, then `sequence`, then `id`, so no two rows tie and a page boundary never repeats or skips a row. The generated LiveView helpers also keep the screen in step with the database in two cases they missed: the `user_request_final` flags set when a user request finishes, and rows an agent saves while the LiveView's subscription is down.
