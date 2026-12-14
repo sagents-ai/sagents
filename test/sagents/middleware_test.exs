@@ -219,6 +219,85 @@ defmodule Sagents.MiddlewareTest do
     end
   end
 
+  describe "apply_handle_info/3" do
+    defmodule HandleInfoMiddleware do
+      @behaviour Middleware
+
+      @impl true
+      def handle_info({:job_finished, job_id}, state, _config) do
+        {:ok, Map.put(state, :finished_job, job_id)}
+      end
+
+      def handle_info({:job_failed, job_id}, _state, _config) do
+        {:error, {:job_failed, job_id}}
+      end
+
+      # The two clauses below match, then fail inside the handler.
+      def handle_info({:clause_error_inside, value}, state, _config) do
+        {:ok, Map.put(state, :checked, only_ok(value))}
+      end
+
+      def handle_info({:undefined_function_inside, module}, state, _config) do
+        {:ok, Map.put(state, :result, module.not_a_function())}
+      end
+
+      defp only_ok(:ok), do: :ok
+    end
+
+    test "skips a middleware that does not implement the callback" do
+      entry = Middleware.init_middleware(MinimalMiddleware)
+
+      assert :skip = Middleware.apply_handle_info({:job_finished, "job-1"}, %{}, entry)
+    end
+
+    test "skips a middleware when no clause of the callback matches the message" do
+      entry = Middleware.init_middleware(HandleInfoMiddleware)
+
+      assert :skip = Middleware.apply_handle_info(:unrelated_message, %{}, entry)
+    end
+
+    test "returns the state from a matching clause" do
+      entry = Middleware.init_middleware(HandleInfoMiddleware)
+      state = %{key: "value"}
+
+      assert {:ok, %{key: "value", finished_job: "job-1"}} =
+               Middleware.apply_handle_info({:job_finished, "job-1"}, state, entry)
+    end
+
+    test "returns the error from a matching clause" do
+      entry = Middleware.init_middleware(HandleInfoMiddleware)
+
+      assert {:error, {:job_failed, "job-1"}} =
+               Middleware.apply_handle_info({:job_failed, "job-1"}, %{}, entry)
+    end
+
+    test "raises a clause error that comes from inside a matching clause" do
+      entry = Middleware.init_middleware(HandleInfoMiddleware)
+
+      error =
+        assert_raise FunctionClauseError, fn ->
+          Middleware.apply_handle_info({:clause_error_inside, :not_ok}, %{}, entry)
+        end
+
+      assert %{module: HandleInfoMiddleware, function: :only_ok, arity: 1} = error
+    end
+
+    test "raises an undefined function error that comes from inside a matching clause" do
+      entry = Middleware.init_middleware(HandleInfoMiddleware)
+
+      error =
+        assert_raise UndefinedFunctionError, fn ->
+          Middleware.apply_handle_info(
+            {:undefined_function_inside, MinimalMiddleware},
+            %{},
+            entry
+          )
+        end
+
+      assert %{module: MinimalMiddleware, function: :not_a_function, arity: 0} = error
+    end
+  end
+
   describe "middleware composition" do
     test "multiple middleware can be initialized" do
       middleware_list = [

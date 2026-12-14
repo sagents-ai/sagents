@@ -137,6 +137,24 @@ defmodule Sagents.AgentServerPendingMessageTest do
     end
   end
 
+  # Queues a follow-up message from `handle_info/3`, which runs in the
+  # AgentServer process.
+  defmodule FollowUpMiddleware do
+    @behaviour Sagents.Middleware
+
+    @impl true
+    def handle_info({:job_finished, job_id}, state, _config) do
+      :ok =
+        AgentServer.queue_message_from_tool(
+          state.agent_id,
+          Message.new_user!("Job #{job_id} finished"),
+          display: :none
+        )
+
+      {:ok, state}
+    end
+  end
+
   defp set_test_pid(module), do: :persistent_term.put({module, :test_pid}, self())
 
   # ── 1-5. The load-bearing tests, through a real AgentServer ──────
@@ -332,6 +350,26 @@ defmodule Sagents.AgentServerPendingMessageTest do
 
       assert_receive {:run_started, state}, 2_000
       assert Enum.any?(state.messages, &(text_of(&1) == "NOW"))
+    end
+
+    test "a middleware can queue a message from handle_info/3, which starts a run" do
+      # handle_info/3 runs in the AgentServer, where a call to the server would
+      # be a call to itself. The queue's door is a cast, so a handler can use it.
+      agent = create_test_agent(middleware: [FollowUpMiddleware])
+      test_pid = self()
+
+      Agent
+      |> expect(:execute, 1, fn _agent, state, _opts ->
+        send(test_pid, {:run_started, state})
+        {:ok, state}
+      end)
+
+      # The server handles this after it has finished starting, when it is idle.
+      server_pid = start_server(agent)
+      send(server_pid, {:job_finished, "job-1"})
+
+      assert_receive {:run_started, state}, 2_000
+      assert Enum.any?(state.messages, &(text_of(&1) == "Job job-1 finished"))
     end
 
     test "add_message/2 returns :ok (not an error) when the message is queued" do
