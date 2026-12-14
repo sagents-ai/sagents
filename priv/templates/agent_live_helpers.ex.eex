@@ -34,6 +34,12 @@ defmodule <%= module %> do
              {:noreply, AgentLiveHelpers.handle_publisher_down(socket, ref, reason)}
            end
 
+       Route `{:agent, _agent_id, {:display_message_saved, row}}`,
+       `{:display_message_updated, row}` and
+       `{:user_request_completed, report}` to their handlers below. The first
+       two put a row on screen as it is written; the third shows which rows
+       form the finished request's final answer.
+
     3. For the action path (send_message, wake_agent, etc.), call
        `<%= coordinator_alias %>.ensure_agent_session_running(socket.assigns,
        agent_request_opts(socket))` and apply the returned changes with
@@ -395,10 +401,24 @@ defmodule <%= module %> do
 
   @doc """
   Route a Phoenix presence diff payload to
-  `<%= subscriber_session_alias %>.handle_presence_diff/2`.
+  `<%= subscriber_session_alias %>.handle_presence_diff_reporting/2`.
+
+  When the diff revives the subscription to this conversation's agent, the
+  transcript is reloaded once: rows the agent saved while the subscription was
+  down were never delivered.
   """
-  def handle_presence_diff(socket, payload),
-    do: assign(socket, <%= subscriber_session_alias %>.handle_presence_diff(socket.assigns, payload))
+  def handle_presence_diff(socket, payload) do
+    {changes, revived_agent_ids} =
+      <%= subscriber_session_alias %>.handle_presence_diff_reporting(socket.assigns, payload)
+
+    socket = assign(socket, changes)
+
+    if socket.assigns[:agent_id] in revived_agent_ids do
+      reload_messages_from_db(socket)
+    else
+      socket
+    end
+  end
 
   # ===========================================================================
   # Status handlers
@@ -440,24 +460,53 @@ defmodule <%= module %> do
     do: assign(socket, <%= subscriber_session_alias %>.handle_llm_message_complete())
 
   @doc """
-  Display message saved — reload from DB and stream-reset (or fall back to
-  `stream_insert/3` if there's no conversation context yet).
+  Display message saved: insert the row into the `:messages` stream.
+
+  The broadcast row is the record as stored, so nothing is read back, and a
+  save costs the same however long the conversation is. A row rewritten later
+  arrives as `{:display_message_updated, row}` and replaces this one in place.
   """
   def handle_display_message_saved(socket, display_msg) do
-    socket =
-      if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
-        socket
-        |> assign(:streaming_delta, nil)
-        |> reload_messages_from_db()
-      else
-        stream_insert(socket, :messages, display_msg)
-      end
-
-    assign(socket, :has_messages, true)
+    socket
+    |> assign(:streaming_delta, nil)
+    |> stream_insert(:messages, display_msg)
+    |> assign(:has_messages, true)
   end
 
   @doc """
+  User request completed: refresh that request's rows from the database.
+
+  Completing a user request flags the rows of its final answer
+  `user_request_final`. Those flags are written in bulk and no row event
+  carries them, so the request's rows are read back and inserted, each
+  replacing its copy in place.
+  """
+  def handle_user_request_completed(socket, %{seq: seq}) when is_integer(seq) do
+    if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
+      socket.assigns.current_scope
+      |> <%= conversations_alias %>.load_user_request_display_messages(
+        socket.assigns.conversation_id,
+        seq
+      )
+      |> Enum.reduce(socket, &stream_insert(&2, :messages, &1))
+    else
+      socket
+    end
+  end
+
+  def handle_user_request_completed(socket, _report), do: socket
+
+  @doc """
   Reload display messages from the database and stream-reset.
+
+  Saves and updates reach the stream row by row, so call this when the rows on
+  screen can no longer be brought up to date that way: after the host deletes
+  or reorders display rows, or changes how they render, and when a revived
+  subscription may have missed rows.
+
+  Sets `:has_messages` from what it loaded. A reload can be the first thing to
+  put rows on screen: a conversation opened empty whose agent saved rows while
+  the subscription was down.
   """
   def reload_messages_from_db(socket) do
     if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
@@ -467,7 +516,9 @@ defmodule <%= module %> do
           socket.assigns.conversation_id
         )
 
-      stream(socket, :messages, messages, reset: true)
+      socket
+      |> stream(:messages, messages, reset: true)
+      |> assign(:has_messages, messages != [])
     else
       socket
     end

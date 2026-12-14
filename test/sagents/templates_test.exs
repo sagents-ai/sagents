@@ -179,6 +179,67 @@ defmodule Sagents.TemplatesTest do
     end
   end
 
+  describe "agent_live_helpers.ex.eex transcript updates" do
+    setup do
+      %{source: render("agent_live_helpers.ex.eex")}
+    end
+
+    defp function_body(source, head) do
+      [_before, rest] = String.split(source, head, parts: 2)
+      [body | _after] = String.split(rest, ~r/\n  (def|defp|@doc) /, parts: 2)
+      body
+    end
+
+    test "a saved row is inserted, not reloaded", %{source: source} do
+      # One saved message broadcasts one row each. A reload per row resends the
+      # whole transcript several times a turn, and grows with the conversation.
+      body = function_body(source, "def handle_display_message_saved(socket, display_msg) do")
+
+      assert body =~ "stream_insert(:messages, display_msg)"
+      refute body =~ "reload_messages_from_db"
+      refute body =~ "load_"
+    end
+
+    test "a completed user request re-reads its own rows", %{source: source} do
+      # `user_request_final` is written in bulk with no row event, so this is
+      # where those flags reach the screen.
+      body = function_body(source, "def handle_user_request_completed(socket, %{seq: seq})")
+
+      assert body =~ "Conversations.load_user_request_display_messages("
+      assert body =~ "stream_insert(&2, :messages, &1)"
+    end
+
+    test "a revived subscription reloads the transcript once", %{source: source} do
+      # Rows saved while the subscription was down were never delivered.
+      body = function_body(source, "def handle_presence_diff(socket, payload) do")
+
+      assert body =~ "AgentSubscriberSession.handle_presence_diff_reporting("
+      assert body =~ "reload_messages_from_db(socket)"
+    end
+
+    test "a reload sets has_messages from what it loaded", %{source: source} do
+      # A revival reload can be the first thing to put rows on screen, in a
+      # conversation that opened empty. Without this the empty state stays
+      # over the rows.
+      body = function_body(source, "def reload_messages_from_db(socket) do")
+
+      assert body =~ "assign(:has_messages, messages != [])"
+    end
+
+    test "the context reads one user request's rows, within the scope" do
+      source = render_persistence("context.ex.eex")
+
+      body =
+        function_body(
+          source,
+          "def load_user_request_display_messages(%Scope{} = scope, conversation_id, seq)"
+        )
+
+      assert body =~ "authorize_conversation(scope, conversation_id)"
+      assert body =~ "transcript_order(:asc)"
+    end
+  end
+
   describe "agent_subscriber_session.ex.eex" do
     setup do
       %{source: render("agent_subscriber_session.ex.eex")}
@@ -208,7 +269,7 @@ defmodule Sagents.TemplatesTest do
       # several, and it is the shape the multi-panel guidance documents.
       assert source =~ "Subscriber.handle_publisher_down(subs, ref, reason, report: true)"
       assert source =~ "{:matched, _sub_key, new_subs} ->"
-      assert source =~ "{new_subs, _revived} ="
+      assert source =~ "{new_subs, revived} ="
 
       assert source =~
                "Subscriber.handle_presence_diff(subs, Subscriber.presence_topic(), payload, report: true)"
@@ -389,6 +450,54 @@ defmodule Sagents.TemplatesTest do
       assert source =~ "defp touch_last_message_at(%Scope{} = scope, conversation_id, at)"
       assert source =~ ~s|fragment("GREATEST(?, ?)", c.last_message_at|
       assert source =~ "{0, _returned} -> Repo.rollback(:not_found)"
+    end
+
+    test "every display-message order is the transcript order, ending with id" do
+      # Rows of different messages can share a timestamp and a sequence. Without
+      # `id` last, Postgres returns them in no fixed order, and a page boundary
+      # between two of them repeats one row and skips the other.
+      source = render_persistence("context.ex.eex")
+
+      helper = function_body(source, "defp transcript_order(query, direction)")
+
+      assert helper =~
+               ~r/\{\^direction, m\.inserted_at\},\s*\{\^direction, m\.sequence\},\s*\{\^direction, m\.id\}/
+
+      # Every other order on display rows goes through the helper.
+      refute source =~ "order_by([m]"
+      assert length(Regex.scan(~r/\|> transcript_order\(:(asc|desc)\)/, source)) == 5
+    end
+
+    test "the context pages display messages by keyset, within the scope" do
+      source = render_persistence("context.ex.eex")
+
+      assert [body] =
+               Regex.run(
+                 ~r/def load_display_messages_page\(%Scope\{\} = scope, conversation_id, opts\) do\n(.*?)\n  end\n/s,
+                 source,
+                 capture: :all_but_first
+               )
+
+      assert body =~ "authorize_conversation(scope, conversation_id)"
+      assert source =~ "defp page_query(conversation_id) do"
+    end
+
+    test "the page cursor predicates bound inserted_at so the index can seek" do
+      # Postgres takes no index range from an `or`. The repeated bound is what
+      # keeps a page deep in a long conversation from scanning every newer row.
+      source = render_persistence("context.ex.eex")
+
+      assert source =~
+               ~r/defp before_cursor\(query, %DisplayMessage\{.*?m\.inserted_at <= \^at and/s
+
+      assert source =~
+               ~r/defp after_cursor\(query, %DisplayMessage\{.*?m\.inserted_at >= \^at and/s
+    end
+
+    test "the display message schema documents the total order" do
+      source = render_persistence("display_message.ex.eex")
+
+      assert source =~ "order_by: [asc: m.inserted_at, asc: m.sequence, asc: m.id]"
     end
 
     test "the schema accepts content carrying keys beyond the per-type ones" do

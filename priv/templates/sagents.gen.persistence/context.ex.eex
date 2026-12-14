@@ -290,6 +290,9 @@ defmodule <%= @context_module %> do
 
     * `:limit` - Maximum number of messages to return (default: all)
     * `:offset` - Number of messages to skip (default: 0)
+
+  To page through a transcript, use `load_display_messages_page/3`; an offset
+  shifts as rows are written.
   """
   def load_display_messages(%Scope{} = scope, conversation_id, opts \\ []) do
     case authorize_conversation(scope, conversation_id) do
@@ -297,7 +300,7 @@ defmodule <%= @context_module %> do
         query =
           DisplayMessage
           |> where([m], m.conversation_id == ^conversation_id)
-          |> order_by([m], [asc: m.inserted_at, asc: m.sequence])
+          |> transcript_order(:asc)
 
         query =
           case Keyword.get(opts, :limit) do
@@ -316,6 +319,209 @@ defmodule <%= @context_module %> do
       {:error, :not_found} ->
         []
     end
+  end
+
+  # Transcript order: oldest first with `:asc`, newest first with `:desc`.
+  #
+  # `id` is a random UUID, so it carries no time order. It only decides between
+  # rows equal on `inserted_at` and `sequence`: their order is arbitrary but the
+  # same on every query, which paging relies on.
+  defp transcript_order(query, direction) do
+    order_by(query, [m], [
+      {^direction, m.inserted_at},
+      {^direction, m.sequence},
+      {^direction, m.id}
+    ])
+  end
+
+  @empty_page %{messages: [], more_before?: false, more_after?: false}
+
+  @doc """
+  Loads one page of a conversation's display messages, by keyset.
+
+  A chat UI can show a long conversation a page at a time with this, rather
+  than loading the whole transcript. Pages are cut at a cursor row, not an
+  offset: rows are written while the user is paging, and an offset would shift
+  under them.
+
+  ## Options
+
+  Give at most one cursor. Each is the id of a display message in the
+  conversation:
+
+    * `before: id` - the `:limit` rows just before the cursor
+    * `after: id` - the `:limit` rows just after the cursor
+    * `around: id` - the cursor row, with up to `div(limit, 2)` rows before it
+      and the rest of the limit after it
+    * none - the newest `:limit` rows
+
+  `:limit` is required and must be a positive integer.
+
+  ## Returns
+
+  `%{messages: [...], more_before?: boolean, more_after?: boolean}`, with the
+  messages in transcript order. The flags say whether the conversation holds
+  further rows on either side of the page.
+
+  A cursor that is not a row of this conversation (another conversation's
+  message, a deleted one, or an id that is not a UUID) gives an empty page, as
+  does a conversation outside `scope`.
+  """
+  def load_display_messages_page(%Scope{} = scope, conversation_id, opts) do
+    limit = page_limit!(opts)
+
+    with :ok <- authorize_conversation(scope, conversation_id),
+         {:ok, cursor} <- page_cursor(conversation_id, opts) do
+      load_page(conversation_id, cursor, limit)
+    else
+      _not_found -> @empty_page
+    end
+  end
+
+  defp page_limit!(opts) do
+    case Keyword.fetch(opts, :limit) do
+      {:ok, limit} when is_integer(limit) and limit > 0 ->
+        limit
+
+      other ->
+        raise ArgumentError,
+              "load_display_messages_page/3 needs a positive integer :limit, got: " <>
+                inspect(other)
+    end
+  end
+
+  defp page_cursor(conversation_id, opts) do
+    case Keyword.take(opts, [:before, :after, :around]) do
+      [] ->
+        {:ok, :latest}
+
+      [{direction, id}] ->
+        case display_message_in(conversation_id, id) do
+          nil -> :error
+          row -> {:ok, {direction, row}}
+        end
+
+      cursors ->
+        raise ArgumentError,
+              "load_display_messages_page/3 takes at most one of :before, :after " <>
+                "and :around, got: " <> inspect(cursors)
+    end
+  end
+
+  # The cursor row, found only inside this conversation, so an id from another
+  # one never anchors a page here.
+  defp display_message_in(conversation_id, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} ->
+        conversation_id
+        |> page_query()
+        |> where([m], m.id == ^uuid)
+        |> Repo.one()
+
+      :error ->
+        nil
+    end
+  end
+
+  defp load_page(conversation_id, :latest, limit) do
+    {rows, more_before?} = rows_before(conversation_id, nil, limit)
+    %{messages: rows, more_before?: more_before?, more_after?: false}
+  end
+
+  # The cursor row lies after a `before:` page and before an `after:` page, so
+  # the side facing the cursor always has more.
+  defp load_page(conversation_id, {:before, cursor}, limit) do
+    {rows, more_before?} = rows_before(conversation_id, cursor, limit)
+    %{messages: rows, more_before?: more_before?, more_after?: true}
+  end
+
+  defp load_page(conversation_id, {:after, cursor}, limit) do
+    {rows, more_after?} = rows_after(conversation_id, cursor, limit)
+    %{messages: rows, more_before?: true, more_after?: more_after?}
+  end
+
+  defp load_page(conversation_id, {:around, cursor}, limit) do
+    before_limit = div(limit, 2)
+    after_limit = limit - before_limit - 1
+    {before_rows, more_before?} = rows_before(conversation_id, cursor, before_limit)
+    {after_rows, more_after?} = rows_after(conversation_id, cursor, after_limit)
+
+    %{
+      messages: before_rows ++ [cursor | after_rows],
+      more_before?: more_before?,
+      more_after?: more_after?
+    }
+  end
+
+  # The display rows of one conversation. Every page query starts here, so a
+  # filter on which rows a page holds (leaving out a content type, say) goes
+  # here once.
+  defp page_query(conversation_id) do
+    where(DisplayMessage, [m], m.conversation_id == ^conversation_id)
+  end
+
+  # Each fetches one row more than asked for, to answer "is there more?"
+  # without a count.
+  #
+  # A limit of 0 comes only from `around:` with a small limit, asking for no
+  # neighbors on that side. It reports `true`: the page has not looked, and
+  # must not claim the conversation ends at the cursor.
+  defp rows_before(_conversation_id, _cursor, 0), do: {[], true}
+
+  defp rows_before(conversation_id, cursor, limit) do
+    rows =
+      conversation_id
+      |> page_query()
+      |> before_cursor(cursor)
+      |> transcript_order(:desc)
+      |> limit(^(limit + 1))
+      |> Repo.all()
+
+    {rows |> Enum.take(limit) |> Enum.reverse(), length(rows) > limit}
+  end
+
+  defp rows_after(_conversation_id, _cursor, 0), do: {[], true}
+
+  defp rows_after(conversation_id, cursor, limit) do
+    rows =
+      conversation_id
+      |> page_query()
+      |> after_cursor(cursor)
+      |> transcript_order(:asc)
+      |> limit(^(limit + 1))
+      |> Repo.all()
+
+    {Enum.take(rows, limit), length(rows) > limit}
+  end
+
+  # `(inserted_at, sequence, id) < cursor`, spelled out rather than written as
+  # a row-value fragment so Ecto casts each parameter to its column's type.
+  #
+  # The leading `inserted_at <=` repeats part of the `or` below and changes no
+  # result. Postgres takes no index range from an `or`, so without it the
+  # query walks every row newer than the cursor before reaching the page; with
+  # it, the scan starts at the cursor.
+  defp before_cursor(query, nil), do: query
+
+  defp before_cursor(query, %DisplayMessage{inserted_at: at, sequence: seq, id: id}) do
+    where(
+      query,
+      [m],
+      m.inserted_at <= ^at and
+        (m.inserted_at < ^at or
+           (m.inserted_at == ^at and (m.sequence < ^seq or (m.sequence == ^seq and m.id < ^id))))
+    )
+  end
+
+  # `(inserted_at, sequence, id) > cursor`. See `before_cursor/2`.
+  defp after_cursor(query, %DisplayMessage{inserted_at: at, sequence: seq, id: id}) do
+    where(
+      query,
+      [m],
+      m.inserted_at >= ^at and
+        (m.inserted_at > ^at or
+           (m.inserted_at == ^at and (m.sequence > ^seq or (m.sequence == ^seq and m.id > ^id))))
+    )
   end
 
   #
@@ -385,7 +591,7 @@ defmodule <%= @context_module %> do
       :ok ->
         DisplayMessage
         |> where([m], m.conversation_id == ^conversation_id and m.user_request_seq == ^seq)
-        |> order_by([m], desc: m.inserted_at, desc: m.sequence)
+        |> transcript_order(:desc)
         |> Repo.all()
         |> Enum.take_while(
           &(&1.message_type == "assistant" and &1.content_type in ~w(text thinking tool_search))
@@ -411,6 +617,27 @@ defmodule <%= @context_module %> do
 
       {:error, :not_found} ->
         %{}
+    end
+  end
+
+  @doc """
+  Loads the display messages of one user request, in transcript order.
+
+  A chat UI refreshes these when the user request completes, because that is
+  when its final answer's rows are flagged `user_request_final`, and the flags
+  are written in bulk with no event per row.
+  """
+  def load_user_request_display_messages(%Scope{} = scope, conversation_id, seq)
+      when is_integer(seq) do
+    case authorize_conversation(scope, conversation_id) do
+      :ok ->
+        DisplayMessage
+        |> where([m], m.conversation_id == ^conversation_id and m.user_request_seq == ^seq)
+        |> transcript_order(:asc)
+        |> Repo.all()
+
+      {:error, :not_found} ->
+        []
     end
   end
 

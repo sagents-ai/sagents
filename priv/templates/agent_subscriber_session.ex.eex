@@ -221,6 +221,18 @@ defmodule <%= module %> do
   `Sagents.Subscriber.handle_presence_diff/4`.
   """
   def handle_presence_diff(state, payload) do
+    {changes, _revived_agent_ids} = handle_presence_diff_reporting(state, payload)
+    changes
+  end
+
+  @doc """
+  Like `handle_presence_diff/2`, but also returns the ids of the agents whose
+  subscriptions the diff revived: `{changes, revived_agent_ids}`.
+
+  Events an agent sent while its subscription was down were never delivered.
+  A host uses the list to re-read what those events would have carried.
+  """
+  def handle_presence_diff_reporting(state, payload) do
     subs = Map.get(state, :sagents_subs, %{})
 
     # `revived` names the subscriptions that just came back. A host holding
@@ -228,10 +240,12 @@ defmodule <%= module %> do
     # goes back into state: `sagents_subs` is a map on every path that reads
     # it, and storing the reporting tuple instead is what makes the *next*
     # diff fail.
-    {new_subs, _revived} =
+    {new_subs, revived} =
       Subscriber.handle_presence_diff(subs, Subscriber.presence_topic(), payload, report: true)
 
-    %{sagents_subs: new_subs}
+    revived_agent_ids = for {:agent, agent_id} <- revived, do: agent_id
+
+    {%{sagents_subs: new_subs}, revived_agent_ids}
   end
 
   @doc """
