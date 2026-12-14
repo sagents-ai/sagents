@@ -2876,28 +2876,32 @@ defmodule Sagents.AgentServer do
     {:noreply, note_activity(server_state)}
   end
 
+  # The execution task replies with `{task.ref, result}`. A reply carrying any
+  # other reference belongs to someone else, such as a `Task.async/1` a
+  # middleware started inside the server, and goes to the catch-all clause.
+  # Cancelling clears `task` after `Task.shutdown/2` has flushed the task's
+  # reply and `:DOWN`, so a cancelled run's messages never reach this clause.
   @impl true
-  def handle_info({ref, result}, server_state) when is_reference(ref) do
-    # Task completed
+  def handle_info({ref, result}, %ServerState{task: %Task{ref: ref}} = server_state) do
     Process.demonitor(ref, [:flush])
-
-    # If we're already cancelled, ignore the task result (race condition)
-    if server_state.status == :cancelled do
-      {:noreply, %{server_state | task: nil}}
-    else
-      handle_execution_result(result, server_state)
-    end
+    handle_execution_result(result, server_state)
   end
 
+  # The server monitors its subscribers and its execution task. A `:DOWN` for
+  # neither, such as one from a `Process.monitor/1` a middleware made, goes to
+  # the middleware like any other message the server does not claim.
   @impl true
-  def handle_info({:DOWN, ref, :process, pid, reason}, server_state) do
+  def handle_info({:DOWN, ref, :process, pid, reason} = message, server_state) do
     case Publisher.handle_down(server_state.publisher, ref, pid) do
       {:matched, new_pub} ->
         # A subscriber pid went away; clean it up.
         {:noreply, %{server_state | publisher: new_pub}}
 
       :no_match ->
-        handle_task_down(reason, server_state)
+        case server_state.task do
+          %Task{ref: ^ref} -> handle_task_down(reason, server_state)
+          _other -> offer_to_middleware(message, server_state)
+        end
     end
   end
 
@@ -3075,7 +3079,9 @@ defmodule Sagents.AgentServer do
   # message no middleware takes is unexpected, and is logged at debug level to
   # avoid noise. This clause has to stay the last one.
   @impl true
-  def handle_info(message, server_state) do
+  def handle_info(message, server_state), do: offer_to_middleware(message, server_state)
+
+  defp offer_to_middleware(message, server_state) do
     offered =
       Enum.reduce(server_state.agent.middleware, {server_state.state, false}, fn entry, acc ->
         offer_process_message(entry, message, acc, server_state)

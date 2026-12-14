@@ -434,15 +434,17 @@ defmodule Sagents.Middleware do
     when an agent restarts or moves to another node, so a subscription made
     there is made again. One made later is not, and a broadcast sent while no
     process was running is not delivered.
-  - **Messages the server claims are never offered.** These are any
-    `{reference, term}` tuple (read as the reply of the server's own task, so
-    do not start a `Task.async/1` here), `{:DOWN, ...}`, `{:EXIT, ...}`,
-    `{:llm_deltas, _}`, `:inactivity_timeout`, `:shutdown_no_viewers`,
-    presence diffs, and the `{:middleware_message, id, message}` envelope
-    behind `AgentServer.notify_middleware/3`.
-  - **Do not call `Process.monitor/1` from a middleware.** The server reads a
-    `:DOWN` message it does not recognize as its execution task going down,
-    and for any reason other than `:normal` puts the agent into `:error`.
+  - **Messages the server claims are never offered.** These are its own
+    execution task's reply and `:DOWN`, the `:DOWN` of a subscriber it
+    monitors, `{:EXIT, ...}`, `{:llm_deltas, _}`, `:inactivity_timeout`,
+    `:shutdown_no_viewers`, presence diffs, and the
+    `{:middleware_message, id, message}` envelope behind
+    `AgentServer.notify_middleware/3`.
+  - **Tasks and monitors a middleware starts report here.** The reply of a
+    `Task.async/1` and the `:DOWN` of a `Process.monitor/1` started inside the
+    server are offered like any other message. A task delivers both its reply
+    and a `:DOWN` with reason `:normal`, so match on the reference you kept,
+    or call `Process.demonitor(ref, [:flush])` once the reply arrives.
   - **Sub-agents are not covered.** Only the AgentServer offers messages. A
     middleware running inside a sub-agent is not called.
 
