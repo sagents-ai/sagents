@@ -9,11 +9,12 @@ code your app already owns, and your copies may differ from what the generator
 first wrote. Every step starts by finding your code as it is today.
 
 - **[A total order for display rows](#1-add-id-to-every-display-message-order).**
-  One key added to each `order_by`. Small and safe on its own.
+  A private `transcript_order/2` helper that ends every display order with
+  `id`. Small and safe on its own, and the later steps call it.
 - **[A keyset page query](#2-add-the-page-query-optional)** for apps that want
   to show long conversations a page at a time. Optional.
 - **[Saved rows inserted, not reloaded](#4-insert-the-saved-row-instead-of-reloading)**,
-  with the [completion refresh](#5-handle-user_request_completed) and the
+  with the [completion refresh](#5-handle-user_request_completed-report) and the
   [revival reload](#6-reload-once-when-a-subscription-revives) that make it
   safe. Steps 3 to 6 go together.
 - **[A search of your own code](#8-check-your-own-code)** for places that
@@ -59,7 +60,7 @@ rows can repeat one and skip the other. `id` is now the last key everywhere.
 | --- | --- | --- |
 | `id` as the last `order_by` key | Your conversations context, and your own display queries | Recommended |
 | `load_display_messages_page/3` | Your conversations context | Optional |
-| `load_user_request_display_messages/3` | Your conversations context | Needed by step 5 |
+| `load_user_request_display_messages/3` | Your conversations context | Needed by steps 5 and 7 |
 | `handle_display_message_saved/2` inserts the row | Your `AgentLiveHelpers` | Recommended |
 | `handle_user_request_completed/2` and its `handle_info` route | Your `AgentLiveHelpers` and your LiveView | With step 4 |
 | Reload on a revived subscription | Your `AgentSubscriberSession` and `AgentLiveHelpers` | With step 4 |
@@ -73,17 +74,38 @@ or a later one.
 
 **Steps 3 to 6 go together.** The insert-only save handler on its own shows
 final-answer flags late (step 5 fixes that) and loses rows saved while an agent
-was down (step 6 fixes that). Take all four or none. Steps 1 and 2 stand alone.
+was down (step 6 fixes that). Take all four or none.
+
+**Step 1 comes first.** Steps 2, 3 and 7 call the `transcript_order/2` helper
+it adds, so skipping it is a compile error in those steps. Step 2 is optional.
 
 **Your save handler may not look like the template's.** Apps often change it.
 Read what yours does before replacing it:
 
-- It reloads and resets a stream of **rows**: steps 4 to 6 as written.
-- It reloads and resets a stream of **groups** (one item per user request, or
-  any other unit built from several rows): you cannot insert a bare row. Do
-  step 3, then step 7 instead of steps 4 and 5, then step 6.
+- It reloads and resets a stream of **rows**, each rendered from that row
+  alone: steps 4 to 6 as written.
+- It reloads and resets a stream whose items are **not the stored rows as they
+  are**: you cannot insert a bare row. Do step 3, then step 7 instead of steps
+  4 and 5, then step 6. This covers more than it first seems:
+  - **groups**, one item per user request or any other unit built from several
+    rows;
+  - **prepared rows**, one item per row but built with help from other rows:
+    a row folded into another (progress notes nested under their tool call),
+    a value computed from the previous row (time since the last message), or
+    rows left out of the stream (content types the UI never shows);
+  - **anything passed through a function** between `Repo.all` and `stream/4`.
+    If the full load calls something on the list before streaming it, a bare
+    broadcast row skips that function, and inserting it shows the row
+    differently from how a reload would.
 - It already inserts rows rather than reloading: check that it also does steps
   5 and 6, which is where an insert-only handler usually falls short.
+- It loads **a page or window** of the transcript rather than all of it (see
+  step 2): read "If your stream holds only part of the transcript" in step 4
+  before inserting anything.
+
+When unsure, compare one row both ways: render the conversation after a full
+reload, then render it with that row arriving as a broadcast. If they differ,
+the row needs the step 7 treatment.
 
 **The compiler will not help you.** Work the steps in order and run the
 searches.
@@ -102,7 +124,7 @@ searches.
 
    ```
    grep -rn "def load_display_messages\|def trailing_answer_row_ids\|def user_requests_by_seq" lib/
-   grep -rn "order_by" lib/ | grep "sequence"
+   grep -rn -A4 "order_by" lib/ | grep "sequence"
    grep -rn "def handle_display_message_saved\|def reload_messages_from_db" lib/
    grep -rn "def handle_presence_diff" lib/
    grep -rn "display_message_saved\|display_message_updated\|user_request_completed" lib/
@@ -389,6 +411,11 @@ line to `load_display_messages/3`'s doc:
   end
 ```
 
+Adopting this changes what steps 4 and 5 may do. Once the stream holds only
+part of the transcript, inserting a row the screen does not already show can
+put it in the wrong place: read "If your stream holds only part of the
+transcript" in step 4.
+
 Two things to keep if you change it:
 
 - **`page_query/1` is where a filter goes.** Every page query starts there, so
@@ -403,6 +430,13 @@ Two things to keep if you change it:
 
 Add this to your context beside `user_requests_by_seq/2`. It uses the existing
 `[:conversation_id, :user_request_seq]` index.
+
+If your context already has a function by this name and arity (an app that
+built paging before this release may have one, taking a list of request numbers
+for example), do not change its callers to fit. Give the template's
+one-request version this name, rename yours to say what differs, and update its
+callers. The template's name is the one later guides and templates will refer
+to.
 
 ```elixir
   @doc """
@@ -472,8 +506,25 @@ reload. If your LiveView's `{:display_message_saved, _}` clause calls
 `reload_messages_from_db/1` itself, change that call too. Check that
 `stream_insert: 3` is in your `import Phoenix.LiveView, only: [...]` list.
 
-Update `reload_messages_from_db/1`'s doc so the next reader knows when it is
-still the right call:
+#### If your stream holds only part of the transcript
+
+`stream_insert/3` of a row that is not in the stream **appends it at the end**.
+That is right for a full transcript, where a saved row is always the newest.
+It is wrong when the stream holds a page or window (step 2, or your own
+paging) and the user has scrolled back so the newest rows are not loaded: the
+row appears after old messages, with a gap before it. Before inserting a saved
+row, check that the stream holds the conversation's newest row. If it does not,
+skip the insert and show that newer messages exist (a "jump to latest"
+control); loading forward reads the row from the database later anyway. If
+your stream prunes with `:limit`, pass the limit on this insert too: a limit
+given to `stream/4` does not carry over to later inserts.
+
+Update `reload_messages_from_db/1` so it sets `:has_messages` from what it
+loaded, and its doc so the next reader knows when it is still the right call.
+The old reload always ran inside the save handler, which set `:has_messages`
+right after it. Step 6 calls it on its own, and in a conversation that opened
+empty, a reload that leaves `:has_messages` false keeps the empty state on
+screen over the rows it just loaded:
 
 ```elixir
   @doc """
@@ -481,11 +532,32 @@ still the right call:
 
   Saves and updates reach the stream row by row, so call this when the rows on
   screen can no longer be brought up to date that way: after the host deletes
-  or reorders display rows, or changes how they render.
+  or reorders display rows, or changes how they render, and when a revived
+  subscription may have missed rows.
+
+  Sets `:has_messages` from what it loaded. A reload can be the first thing to
+  put rows on screen: a conversation opened empty whose agent saved rows while
+  the subscription was down.
   """
   def reload_messages_from_db(socket) do
-    # ... unchanged
+    if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
+      messages =
+        Conversations.load_display_messages(
+          socket.assigns.current_scope,
+          socket.assigns.conversation_id
+        )
+
+      socket
+      |> stream(:messages, messages, reset: true)
+      |> assign(:has_messages, messages != [])
+    else
+      socket
+    end
+  end
 ```
+
+If your reload builds groups or prepared items (step 7), set the flag from
+what it streams.
 
 ### 5. Handle `{:user_request_completed, report}`
 
@@ -515,6 +587,25 @@ Add the helper beside `handle_display_message_saved/2`:
 
   def handle_user_request_completed(socket, _report), do: socket
 ```
+
+The template inserts every row of the request. With a full transcript every
+one of those rows is already on screen, so each insert replaces its copy in
+place. If your stream may lack some of them (it holds a page or window, or it
+leaves some content types out), the missing ones are appended at the end, out
+of order, and rows you deliberately left out appear. In that case insert with
+`update_only: true`, which replaces a row on screen and ignores one that is
+not:
+
+```elixir
+      |> Enum.reduce(socket, &stream_insert(&2, :messages, &1, update_only: true))
+```
+
+`:update_only` needs Phoenix LiveView 1.1 or later; check your `mix.lock`. On
+an older LiveView, filter the rows to the ids your stream holds, which needs a
+record of those ids in your assigns. With a full transcript, the template's
+plain insert is right. It also delivers any row of the request the screen
+missed, though at the end of the stream rather than in its place; the reload
+in step 6 is what puts a missed row back in order.
 
 Route the event to it from every LiveView that shows a transcript:
 
@@ -603,12 +694,31 @@ In your `AgentLiveHelpers`:
 
 If you overrode either function, apply the rule to your version: after the
 subscriptions are updated, reload the transcript once when the agent on screen
-is among the revived. Never store the `{changes, revived}` tuple in
+is among the revived. The reload must set `:has_messages` (step 4), or a
+conversation that opened empty keeps its empty state over the reloaded rows. Never store the `{changes, revived}` tuple in
 `sagents_subs`; only the map goes back into state.
 
-### 7. Apps that stream user-request groups
+Your `handle_presence_diff/2` may already return a tuple, if you adopted
+`report: true` earlier. Move it to the template's shape anyway: the plain
+function returns the changes, and `handle_presence_diff_reporting/2` returns
+the tuple. Update its callers. Note the second element: the library reports
+subscription keys (`{:agent, agent_id}`), and the reporting function turns them
+into bare agent ids, which is what the comparison with `:agent_id` needs.
 
-Skip this step if your stream items are rows.
+"Reload the transcript" means whatever your app does to show a conversation
+from the database. If your stream holds a page or window, reloading the newest
+page is right for a user who is following the bottom, but it moves a user who
+has scrolled back to read. For them, refresh only what they can see (the
+current user request, say) and leave a detached view alone; loading forward
+reads the missed rows later.
+
+### 7. Apps whose stream items are not bare rows
+
+Skip this step if each stream item is a stored row, rendered from that row
+alone. "Read this before you start" lists the cases that need it: groups,
+prepared rows, and anything the full load passes through a function. The
+remedy is the same for all of them: refresh the user request the event
+belongs to, built the way the full load builds it.
 
 If each stream item is built from several rows (one group per user request,
 holding its opening message, its work and its final answer), a bare row cannot
@@ -617,7 +727,9 @@ be inserted. Rebuild only the affected group instead: read its rows with
 that builds your groups, and `stream_insert/3` it. The group's DOM id must be
 the one your full load gives it, so the insert replaces it in place, and a new
 group (a new user request) appends at the end, where a full reload would also
-put it.
+put it. If your stream holds a page or window, read "If your stream holds only
+part of the transcript" in step 4 first: a new group inserted while the user
+has scrolled back lands after old messages, just as a bare row would.
 
 ```elixir
 def handle_display_message_saved(socket, display_msg) do
@@ -661,7 +773,34 @@ end
 own group builder and whatever it needs besides the rows. If it takes the
 recorded user requests, read the one for `seq` rather than all of them, so a
 save does not read every request of the conversation. Do step 6 as written:
-a revival still reloads everything.
+a revival still reloads everything. Make that reload set `:has_messages` from the
+groups it streams, as step 4 describes for rows.
+
+**Prepared rows** follow the same pattern with one item per row: read the
+request's rows, run them through the same function the full load uses, and
+insert each result. A row that now prepares to nothing (a content type you
+leave out) and is on screen needs `stream_delete/3`, not an insert. If the
+preparation needs rows outside the request (the row before the request, for a
+time since the last message), read those too, or accept that the first row of
+a request is prepared without it, as it would be at the edge of a page.
+
+**Bursts.** One saved message broadcasts several rows back to back, so a
+handler that reads per event reads the same request several times. If that
+matters to you, coalesce with a flag in your assigns:
+
+- An event that finds no flush pending refreshes its request at once, sets
+  `refresh_pending?` to `true`, and does `send(self(), :refresh_pending)`.
+- An event that finds a flush pending only records its request number.
+- On `:refresh_pending`, refresh the recorded requests once, clear the list,
+  and set `refresh_pending?` back to `false`.
+
+Clearing the flag in the flush is what keeps this correct: an event that
+arrives after the flush finds no flush pending and starts a new one, rather
+than being recorded and never refreshed. Usually the rest of a burst is
+already in the mailbox when `:refresh_pending` is handled, so a burst costs two
+reads, but that is not guaranteed: the agent sends its rows one at a time, and
+across nodes nothing orders its messages against the one the LiveView sends
+itself. This is an optimization; skip it unless reads per save show up.
 
 ### 8. Check your own code
 
@@ -669,10 +808,15 @@ Saves no longer reload the transcript as a side effect. Code that changed rows
 and counted on the next save to show it must now reload itself:
 
 ```
-grep -rn "Repo.delete\|delete_all" lib/ | grep -i "display"
-grep -rn "update_all" lib/ | grep -i "display"
+grep -rn -B8 "Repo.delete\|delete_all\|update_all" lib/ | grep -i "display"
 grep -rn "reload_messages_from_db" lib/
 ```
+
+The `-B8` matters: a query usually names `DisplayMessage` several lines above
+the `Repo` call that runs it, so a search for both on one line finds almost
+nothing. Each hit is a line near a write, not the write itself; open the file
+and read the pipeline. The generated `mark_final_rows/3` is one of the hits,
+and step 5 already covers it.
 
 - Deleting display rows: call `reload_messages_from_db/1` afterwards in the
   LiveView showing the conversation, or `stream_delete/3` the rows.
@@ -698,6 +842,17 @@ Your app cannot run the template's own checks, so test your copies:
   reads nothing, `handle_user_request_completed/2` reads that request's rows,
   and `handle_presence_diff/2` reloads only when the revived list holds the
   current agent.
+- **The revival, end to end.** A real revival needs the agent process to die
+  and register again, which a test cannot arrange reliably. Stub
+  `handle_presence_diff_reporting/2` to report the conversation's agent as
+  revived, insert a row straight into the database (so no event carries it),
+  send the LiveView a `%Phoenix.Socket.Broadcast{event: "presence_diff"}`, and
+  assert the row is rendered. Open the conversation empty for this one: it
+  also proves the reload replaces the empty state. Then, with a row already on
+  screen so the list renders, report a different agent id and assert the new
+  row did not appear. Everything after the stub is real.
+- **A partial stream** (if yours holds a page or window): a completed request
+  whose early rows are not loaded leaves the rendered order unchanged.
 
 ---
 
@@ -708,8 +863,9 @@ Your app cannot run the template's own checks, so test your copies:
 Open a conversation with some history, open the browser's network panel on
 the LiveView websocket, and send a message that makes the agent call a tool or
 two. Rows appear in order, tool calls change status in place, and each saved
-row sends one small diff. If each frame carries the whole transcript, a reload
-is still running on save: check step 4 and your LiveView's clause.
+row sends one small diff (with step 7, a diff the size of the current user
+request). If each frame carries the whole transcript, a reload is still running
+on save: check step 4 and your LiveView's clause.
 
 ### Check 2: the final answer is flagged when the request ends
 
@@ -719,14 +875,21 @@ conversation. If it changes only after a reload, check step 5's route.
 
 ### Check 3: a revived agent fills its gap
 
-Start a long turn, stop the agent process mid-turn (or restart the node
-hosting it), and let it come back. Rows saved while it was down appear without
-reopening the conversation. If they do not, check step 6.
+This is hard to see by hand. Rows are missed only when a new agent process
+saves them before the presence diff revives the subscription, and stopping an
+agent by hand rarely produces that. Rely on the end-to-end revival test from
+step 9. If you do try it by hand (restart the node hosting an agent during a
+long turn), look for the reload rather than for missing rows: the transcript
+redraws once when the agent comes back.
 
 ### Check 4: read the inventory back
 
-Re-run the Prerequisites searches. They find `m.id` in each display
-`order_by`, the new context functions, the insert in the save handler, the
+Re-run the Prerequisites searches. The `order_by` search now finds only the
+`transcript_order/2` helper, the one place display rows are ordered; confirm
+every display query calls it with `grep -rn "transcript_order" lib/`, and that
+any display query outside the context ends its own `order_by` with `m.id`. The
+other searches find the new context functions, the insert (or, with step 7, the
+request refresh) in the save handler, the
 completion handler and its route, the reporting presence diff, and whatever you
 changed in step 8.
 

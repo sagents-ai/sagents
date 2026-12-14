@@ -501,7 +501,12 @@ defmodule <%= module %> do
 
   Saves and updates reach the stream row by row, so call this when the rows on
   screen can no longer be brought up to date that way: after the host deletes
-  or reorders display rows, or changes how they render.
+  or reorders display rows, or changes how they render, and when a revived
+  subscription may have missed rows.
+
+  Sets `:has_messages` from what it loaded. A reload can be the first thing to
+  put rows on screen: a conversation opened empty whose agent saved rows while
+  the subscription was down.
   """
   def reload_messages_from_db(socket) do
     if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
@@ -511,7 +516,9 @@ defmodule <%= module %> do
           socket.assigns.conversation_id
         )
 
-      stream(socket, :messages, messages, reset: true)
+      socket
+      |> stream(:messages, messages, reset: true)
+      |> assign(:has_messages, messages != [])
     else
       socket
     end

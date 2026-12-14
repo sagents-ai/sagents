@@ -217,6 +217,15 @@ defmodule Sagents.TemplatesTest do
       assert body =~ "reload_messages_from_db(socket)"
     end
 
+    test "a reload sets has_messages from what it loaded", %{source: source} do
+      # A revival reload can be the first thing to put rows on screen, in a
+      # conversation that opened empty. Without this the empty state stays
+      # over the rows.
+      body = function_body(source, "def reload_messages_from_db(socket) do")
+
+      assert body =~ "assign(:has_messages, messages != [])"
+    end
+
     test "the context reads one user request's rows, within the scope" do
       source = render_persistence("context.ex.eex")
 
