@@ -3394,6 +3394,7 @@ defmodule Sagents.AgentServer do
     agent_id = server_state.agent.agent_id
     exec_seq = server_state.execution_seq
     server_name = get_name(agent_id)
+    server_state = callback_server_state(server_state)
 
     %{
       # Sagents-only callback. Fires after before_model hooks, before the LLM call.
@@ -3515,6 +3516,26 @@ defmodule Sagents.AgentServer do
       on_subagent_resolved: fn interrupt_data, status ->
         maybe_update_interrupt_tool_display(server_state, interrupt_data, status)
       end
+    }
+  end
+
+  # The part of the server state the event callbacks read: where to publish,
+  # how to persist display messages, and the middleware that shapes them. The
+  # callbacks run in the execution Task, and each closure that captured the
+  # whole state would carry its own copy of the agent's tools, middleware and
+  # message history there.
+  defp callback_server_state(%ServerState{agent: agent} = server_state) do
+    display_middleware =
+      Enum.filter(agent.middleware, fn %MiddlewareEntry{module: module} ->
+        Code.ensure_loaded?(module) and function_exported?(module, :transform_display_message, 2)
+      end)
+
+    %ServerState{
+      publisher: server_state.publisher,
+      conversation_id: server_state.conversation_id,
+      display_message_persistence: server_state.display_message_persistence,
+      agent: %Agent{agent_id: agent.agent_id, scope: agent.scope, middleware: display_middleware},
+      state: %State{user_request_seq: server_state.state.user_request_seq}
     }
   end
 
