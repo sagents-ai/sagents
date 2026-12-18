@@ -135,11 +135,19 @@ defmodule Sagents.DisplayMessagePersistence do
 
     | Status | Fields |
     |--------|--------|
-    | `:executing` | `%{call_id: "...", name: "...", display_text: "..."}` |
-    | `:completed` | `%{call_id: "...", name: "...", result: "..."}` |
+    | `:executing` | `%{call_id: "...", name: "...", display_text: "...", arguments: %{}}` |
+    | `:completed` | `%{call_id: "...", name: "...", result: "...", processed_content: term()}` |
     | `:failed` | `%{call_id: "...", name: "...", error: "..."}` |
     | `:interrupted` | `%{call_id: "...", display_text: "..."}` |
     | `:cancelled` | `%{call_id: "...", name: "..."}` |
+
+    On `:completed`, `processed_content` is the tool result's `processed_content`:
+    structured data the tool returned for the application and did not send to
+    the model, such as the item a search tool picked. An app can use it to
+    label the call by what it acted on, matching on `name` to know its shape.
+    It is `nil` for most tools, and on the `:completed` updates for an answered
+    question or a resolved sub-agent approval. It can be any term, so an
+    implementation that stores it is responsible for making it storable.
 
   - `context` — Map with `:agent_id`, `:conversation_id`, and `:user_request_seq`
 

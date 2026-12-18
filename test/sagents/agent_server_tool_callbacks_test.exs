@@ -18,8 +18,26 @@ defmodule Sagents.AgentServerToolCallbacksTest do
 
   setup :set_mimic_global
 
+  defmodule RecordingPersistence do
+    @moduledoc false
+    # Sends each `update_tool_status/4` call to the registered test process.
+    # The call runs in the agent's execution task, not the test process.
+    @behaviour Sagents.DisplayMessagePersistence
+
+    def register_test_process(pid), do: :persistent_term.put({__MODULE__, :pid}, pid)
+
+    @impl true
+    def save_message(_scope, _message, _context), do: {:ok, []}
+
+    @impl true
+    def update_tool_status(_scope, status, tool_info, _context) do
+      send(:persistent_term.get({__MODULE__, :pid}), {:update_tool_status, status, tool_info})
+      {:error, :not_found}
+    end
+  end
+
   # Helper to start agent with tools
-  defp start_agent_with_tools(agent_id, tools) do
+  defp start_agent_with_tools(agent_id, tools, supervisor_opts \\ []) do
     model =
       ChatAnthropic.new!(%{
         model: "claude-sonnet-4-6",
@@ -40,8 +58,7 @@ defmodule Sagents.AgentServerToolCallbacksTest do
 
     {:ok, _pid} =
       AgentSupervisor.start_link(
-        name: AgentSupervisor.get_name(agent_id),
-        agent: agent
+        [name: AgentSupervisor.get_name(agent_id), agent: agent] ++ supervisor_opts
       )
 
     # Subscribe via the new direct transport now that the agent is up.
@@ -210,6 +227,85 @@ defmodule Sagents.AgentServerToolCallbacksTest do
 
       stop_agent(agent_id)
     end
+
+    test "carries the result's processed_content to subscribers and persistence" do
+      agent_id = "test-#{:erlang.unique_integer([:positive])}"
+      RecordingPersistence.register_test_process(self())
+
+      picked = %{id: 42, title: "Chapter 3", date: ~D[2026-12-01]}
+
+      tool =
+        Function.new!(%{
+          name: "pick_tool",
+          description: "Picks an item",
+          parameters_schema: %{type: "object", properties: %{}},
+          function: fn _args, _ctx -> {:ok, "Picked Chapter 3", picked} end
+        })
+
+      expect_single_tool_call("call_pick", "pick_tool")
+
+      start_agent_with_tools(agent_id, [tool], display_message_persistence: RecordingPersistence)
+
+      AgentServer.add_message(agent_id, Message.new_user!("Pick one"))
+
+      assert_receive {:agent,
+                      {:tool_execution_update, :completed,
+                       %{call_id: "call_pick", name: "pick_tool", processed_content: ^picked}}}
+
+      assert_receive {:update_tool_status, :completed,
+                      %{call_id: "call_pick", processed_content: ^picked}}
+
+      assert_receive {:agent, {:status_changed, :idle, _}}, 5_000
+
+      stop_agent(agent_id)
+    end
+
+    test "carries a nil processed_content when the tool sets none" do
+      agent_id = "test-#{:erlang.unique_integer([:positive])}"
+      RecordingPersistence.register_test_process(self())
+
+      tool =
+        Function.new!(%{
+          name: "plain_tool",
+          description: "Returns text only",
+          parameters_schema: %{type: "object", properties: %{}},
+          function: fn _args, _ctx -> {:ok, "Plain result"} end
+        })
+
+      expect_single_tool_call("call_plain", "plain_tool")
+
+      start_agent_with_tools(agent_id, [tool], display_message_persistence: RecordingPersistence)
+
+      AgentServer.add_message(agent_id, Message.new_user!("Go"))
+
+      assert_receive {:agent,
+                      {:tool_execution_update, :completed,
+                       %{call_id: "call_plain", processed_content: nil}}}
+
+      assert_receive {:update_tool_status, :completed,
+                      %{call_id: "call_plain", processed_content: nil}}
+
+      assert_receive {:agent, {:status_changed, :idle, _}}, 5_000
+
+      stop_agent(agent_id)
+    end
+  end
+
+  # The model calls `tool_name` once, then answers in plain text.
+  defp expect_single_tool_call(call_id, tool_name) do
+    expect(ChatAnthropic, :call, 1, fn _model, _messages, _callbacks ->
+      {:ok,
+       [
+         Message.new_assistant!(%{
+           content: "Calling",
+           tool_calls: [ToolCall.new!(%{call_id: call_id, name: tool_name, arguments: %{}})]
+         })
+       ]}
+    end)
+
+    expect(ChatAnthropic, :call, 1, fn _model, _messages, _callbacks ->
+      {:ok, [Message.new_assistant!("Done!")]}
+    end)
   end
 
   describe "tool_execution_update :failed event" do

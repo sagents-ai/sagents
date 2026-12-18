@@ -124,7 +124,13 @@ defmodule Sagents.AgentServer do
   - `{:agent, {:tool_execution_update, status, tool_info}}` - Tool execution lifecycle update
     - `status` is one of: `:executing`, `:completed`, `:failed`
     - `:executing` → `tool_info` contains `:call_id`, `:name`, `:display_text`, `:arguments`
-    - `:completed` → `tool_info` contains `:call_id`, `:name`, `:result`
+    - `:completed` → `tool_info` contains `:call_id`, `:name`, `:result`,
+      `:processed_content`. `:result` is the `inspect`ed `ToolResult`.
+      `:processed_content` is the result's `processed_content`: structured
+      data the tool returned for the application and not sent to the model,
+      such as the item a search tool picked. It is `nil` when the tool sets
+      none, and on the `:completed` events for an answered question or a
+      resolved sub-agent approval.
     - `:failed` → `tool_info` contains `:call_id`, `:name`, `:error`
 
   - `{:agent, {:tool_progress, tool_call_id, payload}}` - Progress reported by a
@@ -3469,7 +3475,8 @@ defmodule Sagents.AgentServer do
         tool_info = %{
           call_id: tool_call.call_id,
           name: tool_call.name,
-          result: inspect(tool_result)
+          result: inspect(tool_result),
+          processed_content: tool_result.processed_content
         }
 
         broadcast_tool_event(server_state, :completed, tool_info)
@@ -4303,6 +4310,7 @@ defmodule Sagents.AgentServer do
       call_id: tool_call_id,
       name: "task",
       result: "Task completed",
+      processed_content: nil,
       display_text: Map.get(data, :display_text) || "Task completed"
     })
 
@@ -4343,7 +4351,8 @@ defmodule Sagents.AgentServer do
     broadcast_tool_event(server_state, :completed, %{
       call_id: tool_call_id,
       name: answered_tool_name(server_state, tool_call_id),
-      result: "Question answered"
+      result: "Question answered",
+      processed_content: nil
     })
 
     maybe_resolve_tool_result(server_state, tool_call_id, "Question answered")
