@@ -329,6 +329,85 @@ defmodule Sagents.TemplatesTest do
     end
   end
 
+  describe "conversation_search.ex.eex" do
+    setup do
+      %{
+        source:
+          EEx.eval_file(
+            Path.join([__DIR__, "..", "..", "priv", "templates", "conversation_search.ex.eex"]),
+            module: "MyApp.Agents.ConversationSearch",
+            conversations_module: "MyApp.Conversations"
+          )
+      }
+    end
+
+    test "renders to syntactically valid Elixir", %{source: source} do
+      assert {:ok, _ast} = Code.string_to_quoted(source)
+    end
+
+    test "defines every callback of the behaviour", %{source: source} do
+      assert source =~ "@behaviour Sagents.ConversationSearch"
+
+      for {name, arity} <- Sagents.ConversationSearch.behaviour_info(:callbacks) do
+        args = List.duplicate("\\w+", arity) |> Enum.join(", ")
+
+        assert source =~ ~r/@impl true\n(\s*#.*\n)*  def #{name}\(#{args}\)(,| do)/,
+               "#{name}/#{arity} is missing"
+      end
+    end
+
+    test "casts the id a model chose, and reads the conversation in the scope", %{source: source} do
+      body = function_body(source, "def read_conversation(scope, conversation_id, opts) do")
+
+      assert body =~ "Ecto.UUID.cast(conversation_id)"
+      assert body =~ "MyApp.Conversations.get_conversation(scope, id, searchable: true)"
+    end
+
+    test "lists and reads through the same filter as search", %{source: source} do
+      assert function_body(source, "def list_recent(scope, opts) do") =~ "searchable: true"
+
+      context = render_persistence("context.ex.eex")
+      assert context =~ "defp searchable_query(query), do: query"
+      assert function_body(context, "defp search_filters(") =~ "searchable_query(query)"
+
+      for head <- [
+            "def get_conversation(%Scope{} = scope, id, opts \\\\ []) do",
+            "def list_conversations(%Scope{} = scope, opts \\\\ []) do"
+          ] do
+        assert function_body(context, head) =~ "searchable_if(opts)", head
+      end
+    end
+
+    test "reads from either end, with tool calls, and only resume_work results", %{
+      source: source
+    } do
+      body = function_body(source, "def read_conversation(scope, conversation_id, opts) do")
+      assert body =~ "Keyword.get(opts, :from, :end)"
+      assert function_body(source, "defp read_forward(") =~ "[from: :start]"
+
+      assert source =~ ~s|defp entry(%{content_type: "tool_call"|
+      assert source =~ "role: :activity"
+
+      # The one tool result read is a `resume_work` result, as a resumed entry.
+      assert [_one] = Regex.scan(~r/"tool_result"/, source)
+      assert source =~ ~s|content: %{"name" => "resume_work", "content" => text}|
+      assert source =~ "role: :resumed"
+      assert source =~ ~s|content["is_error"]|
+
+      context = render_persistence("context.ex.eex")
+      assert function_body(context, "defp page_cursor(") =~ "[from: :start] ->"
+      assert context =~ "defp load_page(conversation_id, :earliest, limit) do"
+    end
+
+    test "the context lists conversations since a time" do
+      source = render_persistence("context.ex.eex")
+      body = function_body(source, "def list_conversations(%Scope{} = scope, opts \\\\ []) do")
+
+      assert body =~ "Keyword.get(opts, :since)"
+      assert body =~ "c.last_message_at >= ^since"
+    end
+  end
+
   defp index_of(source, needle) do
     case :binary.match(source, needle) do
       {start, _length} -> start
@@ -492,6 +571,51 @@ defmodule Sagents.TemplatesTest do
 
       assert source =~
                ~r/defp after_cursor\(query, %DisplayMessage\{.*?m\.inserted_at >= \^at and/s
+    end
+
+    # The search index covers a query only when both use the same expression
+    # and the same row conditions.
+    @search_expression "to_tsvector('english'::regconfig, left(COLUMN->>'text', 100000))"
+
+    for prefix <- ["sagents_", "ai_chat_"] do
+      test "the migration indexes message text for search, with prefix #{prefix}" do
+        source = render_persistence("migration.exs.eex", table_prefix: unquote(prefix))
+
+        assert {:ok, _ast} = Code.string_to_quoted(source)
+        assert source =~ "CREATE INDEX #{unquote(prefix)}display_messages_search_index"
+        assert source =~ "ON #{unquote(prefix)}display_messages\n"
+        assert source =~ ~s("DROP INDEX #{unquote(prefix)}display_messages_search_index")
+        assert source =~ String.replace(@search_expression, "COLUMN", "content")
+
+        assert source =~
+                 "WHERE content_type = 'text' AND message_type IN ('user', 'assistant')"
+      end
+    end
+
+    test "the context searches with the index's expression and row conditions" do
+      source = render_persistence("context.ex.eex", table_prefix: "ai_chat_")
+
+      assert {:ok, _ast} = Code.string_to_quoted(source)
+      assert source =~ String.replace(@search_expression, "COLUMN", "?")
+
+      assert source =~
+               ~s|where: m.content_type == "text" and m.message_type in ["user", "assistant"]|
+    end
+
+    test "the context searches conversations within the scope" do
+      source = render_persistence("context.ex.eex")
+
+      assert source =~ "def search_conversations(%Scope{} = scope, query, opts \\\\ [])"
+      assert function_body(source, "defp matching_rows(") =~ "scope_conversation_query(scope)"
+      assert function_body(source, "defp matching_titles(") =~ "scope_query(scope)"
+      refute source =~ "search_messages"
+    end
+
+    test "the context ranks a match on the title alone below any match in the text" do
+      source = render_persistence("context.ex.eex")
+
+      assert function_body(source, "defp group_matches(") =~
+               "Enum.sort_by(&{&1.fragments != [], &1.score}, :desc)"
     end
 
     test "the display message schema documents the total order" do

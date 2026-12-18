@@ -350,7 +350,7 @@ AgentServer.start_link(
 ### 1. Generate Schemas
 
 ```bash
-mix sagents.gen.persistence MyApp.Conversations \
+mix sagents.setup MyApp.Conversations \
   --scope MyApp.Accounts.Scope \
   --owner-type user \
   --owner-field user_id \

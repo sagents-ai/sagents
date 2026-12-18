@@ -371,6 +371,11 @@ defmodule Sagents.AgentServer do
       # message rather than growing a list. The GenServer already serializes every
       # write, so the merge needs no coordination.
       pending_message: nil,
+      # Metadata that middleware messages wrote while a run was going, by key.
+      # The run works on its own copy of the state, and its result replaces
+      # `state` wholesale, so these are put back on top of that result. A title
+      # that a background task delivers mid-run would be lost otherwise.
+      run_metadata: %{},
       # The display rows of the latest message that could be the current
       # user request's final answer, as `{seq, rows}`. A later candidate replaces
       # it; completion reports it. Not persisted: after a restart the report
@@ -2109,7 +2114,8 @@ defmodule Sagents.AgentServer do
       server_state
       | status: :running,
         interrupt_data: nil,
-        execution_seq: server_state.execution_seq + 1
+        execution_seq: server_state.execution_seq + 1,
+        run_metadata: %{}
     }
 
     new_state =
@@ -3054,7 +3060,10 @@ defmodule Sagents.AgentServer do
         case Middleware.apply_handle_message(message, server_state.state, entry) do
           {:ok, updated_state} ->
             # Update server state
-            new_server_state = %{server_state | state: updated_state}
+            new_server_state =
+              %{server_state | state: updated_state}
+              |> note_run_metadata(server_state.state, updated_state)
+
             # if debug pubsub is enabled, it will be notified.
             broadcast_debug_event(
               new_server_state,
@@ -3089,7 +3098,7 @@ defmodule Sagents.AgentServer do
 
     case offered do
       {state, true} ->
-        {:noreply, %{server_state | state: state}}
+        {:noreply, %{server_state | state: state} |> note_run_metadata(server_state.state, state)}
 
       {_state, false} ->
         Logger.debug("AgentServer received unexpected message: #{inspect(message)}")
@@ -3633,7 +3642,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :idle,
-          state: new_state,
+          state: with_run_metadata(new_state, server_state),
           error: nil
       })
 
@@ -3689,7 +3698,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :interrupted,
-          state: interrupted_state,
+          state: with_run_metadata(interrupted_state, server_state),
           interrupt_data: interrupt_data
       })
 
@@ -3732,7 +3741,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :paused,
-          state: paused_state,
+          state: with_run_metadata(paused_state, server_state),
           error: nil
       })
 
@@ -3790,6 +3799,30 @@ defmodule Sagents.AgentServer do
 
     {:noreply, %{updated_state | task: nil}}
   end
+
+  # Records the metadata a middleware message changed, while a run is going.
+  # Between runs the live state is the one the next run starts from, and
+  # nothing needs recording.
+  defp note_run_metadata(%ServerState{status: :running} = server_state, before, updated) do
+    changed =
+      for {key, value} <- updated.metadata,
+          Map.get(before.metadata, key, {__MODULE__, :absent}) != value,
+          into: %{},
+          do: {key, value}
+
+    %{server_state | run_metadata: Map.merge(server_state.run_metadata, changed)}
+  end
+
+  defp note_run_metadata(server_state, _before, _updated), do: server_state
+
+  # A run's result carries the metadata of the state it started from. What
+  # middleware messages wrote since then is newer, and goes on top.
+  defp with_run_metadata(%State{} = state, %ServerState{run_metadata: run_metadata})
+       when map_size(run_metadata) == 0,
+       do: state
+
+  defp with_run_metadata(%State{} = state, %ServerState{run_metadata: run_metadata}),
+    do: %{state | metadata: Map.merge(state.metadata, run_metadata)}
 
   # Broadcast state changes - broadcasts todos and debug state update
   defp broadcast_state_changes(%ServerState{} = server_state, %State{} = new_state) do
@@ -3906,28 +3939,29 @@ defmodule Sagents.AgentServer do
         :ok
 
       sup_pid ->
-        children = DynamicSupervisor.which_children(sup_pid)
+        child_pids =
+          for {_id, child_pid, :worker, _mods} when is_pid(child_pid) <-
+                DynamicSupervisor.which_children(sup_pid),
+              do: child_pid
 
-        Enum.each(children, fn
-          {_id, child_pid, :worker, _mods} when is_pid(child_pid) ->
-            cancel_subagent_child(server_state, child_pid, sup_pid)
+        # Read from the sub-agents' process dictionaries BEFORE they are
+        # terminated -- Process.info doesn't go through the message queue, so it
+        # works even when a process is blocked in an LLM call.
+        tool_call_ids = child_pids |> Enum.map(&read_tool_call_id/1) |> Enum.filter(&is_binary/1)
 
-          _other ->
-            :ok
-        end)
+        Enum.each(child_pids, &cancel_subagent_child(server_state, &1, sup_pid))
 
-        :ok
+        # A custom tool can start several sub-agents in one call. The call is
+        # reported once.
+        tool_call_ids
+        |> Enum.uniq()
+        |> Enum.each(&report_cancelled_tool_call(server_state, &1))
     end
   catch
     :exit, _reason -> :ok
   end
 
   defp cancel_subagent_child(server_state, child_pid, sup_pid) do
-    # Snapshot the tool_call_id from the sub-agent's process dictionary BEFORE
-    # we terminate it -- Process.info doesn't go through the message queue, so
-    # it works even when the process is blocked in an LLM call.
-    tool_call_id = read_tool_call_id(child_pid)
-
     broadcast_ok =
       try do
         GenServer.call(child_pid, :prepare_cancel, 300) == :ok
@@ -3941,18 +3975,6 @@ defmodule Sagents.AgentServer do
       broadcast_fallback_subagent_cancel(server_state, child_pid)
     end
 
-    # Update the main agent's "task" tool-call display message to :cancelled
-    # so the chat UI stops showing a spinner for work that was abandoned.
-    # Fires the :tool_execution_update broadcast AND persists via
-    # DisplayMessagePersistence (if configured), mirroring the normal tool
-    # completion path.
-    if is_binary(tool_call_id) do
-      broadcast_tool_event(server_state, :cancelled, %{
-        call_id: tool_call_id,
-        name: "task"
-      })
-    end
-
     case DynamicSupervisor.terminate_child(sup_pid, child_pid) do
       :ok -> :ok
       {:error, :not_found} -> :ok
@@ -3961,6 +3983,33 @@ defmodule Sagents.AgentServer do
     :exit, _reason -> :ok
   end
 
+  # Update the display message of the tool call that started a sub-agent to
+  # :cancelled so the chat UI stops showing a spinner for work that was
+  # abandoned. Fires the :tool_execution_update broadcast AND persists via
+  # DisplayMessagePersistence (if configured), mirroring the normal tool
+  # completion path.
+  defp report_cancelled_tool_call(server_state, tool_call_id) do
+    broadcast_tool_event(server_state, :cancelled, %{
+      call_id: tool_call_id,
+      name: tool_call_name(server_state.state.messages, tool_call_id) || "task"
+    })
+  end
+
+  # The name of the tool the model called with this id. Newest message first:
+  # the call being cancelled is in the turn that is running.
+  defp tool_call_name(messages, tool_call_id) do
+    messages
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      %LangChain.Message{role: :assistant, tool_calls: calls} when is_list(calls) ->
+        Enum.find_value(calls, &if(&1.call_id == tool_call_id, do: &1.name))
+
+      _other ->
+        nil
+    end)
+  end
+
+  # The id of the tool call that started a sub-agent, or nil.
   defp read_tool_call_id(pid) do
     case Process.info(pid, :dictionary) do
       {:dictionary, dict} -> Keyword.get(dict, :tool_call_id)
@@ -4714,7 +4763,8 @@ defmodule Sagents.AgentServer do
     new_state = %{
       server_state
       | execution_seq: server_state.execution_seq + 1,
-        status: :running
+        status: :running,
+        run_metadata: %{}
     }
 
     pubsub_callbacks = build_pubsub_callbacks(new_state)

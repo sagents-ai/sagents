@@ -124,13 +124,15 @@ defmodule Sagents.SubAgent do
   # is raised from inside a tool body, so it comes back to the parent wrapped as
   # `:subagent_hitl` with the question buried where nothing looks for it. See
   # `compose_child_system_prompt/1`, which already instructs every task
-  # sub-agent that it cannot ask questions.
+  # sub-agent that it cannot ask questions. `History` runs sub-agents of its own
+  # to read past conversations, so inheriting it would nest them.
   #
   # This filters inheritance only. A `SubAgent.Config` naming one of these in
   # its own `:middleware` list still gets it.
   @never_inherited_middleware [
     Sagents.Middleware.SubAgent,
-    Sagents.Middleware.AskUserQuestion
+    Sagents.Middleware.AskUserQuestion,
+    Sagents.Middleware.History
   ]
 
   @primary_key false
@@ -1372,7 +1374,7 @@ defmodule Sagents.SubAgent do
   @doc """
   Build a middleware stack for subagents, filtering out blocked middleware.
 
-  Two middleware modules are excluded from inheritance by default, without
+  Three middleware modules are excluded from inheritance by default, without
   needing to appear in `:block_middleware`:
 
   - `Sagents.Middleware.SubAgent`, to prevent recursive subagent nesting.
@@ -1381,6 +1383,8 @@ defmodule Sagents.SubAgent do
     "You cannot ask the user questions. There is no user in this
     conversation.", so inheriting the `ask_user` tool handed the sub-agent a
     capability the prompt then had to police.
+  - `Sagents.Middleware.History`, because its tools run sub-agents, which a
+    sub-agent must not do.
 
   Only *inherited* middleware is filtered. Middleware passed explicitly as
   `additional_middleware` (a `SubAgent.Config`'s own `:middleware` list) is
