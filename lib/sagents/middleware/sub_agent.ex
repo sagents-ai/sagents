@@ -82,10 +82,14 @@ defmodule Sagents.Middleware.SubAgent do
      in this conversation.", so inheriting the `ask_user` tool handed the
      subagent a capability the prompt then had to police.
 
-  3. **Blocked middleware is excluded** - Any modules listed in `:block_middleware`
+  3. **History middleware is excluded** - The tools of `Sagents.Middleware.History`
+     run sub-agents of their own, so inheriting them would nest sub-agents. The
+     parent can look something up and pass what it found in the `instructions`.
+
+  4. **Blocked middleware is excluded** - Any modules listed in `:block_middleware`
      are filtered out before passing to the subagent.
 
-  4. **One ability set is inherited** - When the parent uses
+  5. **One ability set is inherited** - When the parent uses
      `Sagents.Middleware.AbilitySetSwitcher`, the subagent inherits the rails
      plus the members of one set, as ordinary middleware: the set active when
      it starts, or the set named by `mode`. The switcher and the members of
@@ -769,11 +773,9 @@ defmodule Sagents.Middleware.SubAgent do
       SubAgents)
     - `:resume_info` - Resume information if continuing interrupted SubAgent
 
-  - `config` - Middleware configuration map containing:
-    - `:agent_map` - Map of task_name -> Agent struct
-    - `:descriptions` - Map of task_name -> description string
-    - `:agent_id` - Parent agent ID
-    - `:model` - Model configuration
+  - `config` - The configuration map `init/1` returns. Build it once, in the
+    `init/1` of the middleware that owns the calling tool; see the example. One
+    key may be added to it for a call:
     - `:initial_messages` (optional) - List of `%LangChain.Message{}` structs
       to slot between the sub-agent's system messages and the user instruction.
       Use this to inject per-call reference content (e.g. a
@@ -789,48 +791,87 @@ defmodule Sagents.Middleware.SubAgent do
 
   ## Returns
 
-  - `{:ok, result}` - SubAgent completed successfully, returns final message
-    content
-  - `{:interrupt, interrupt_data}` - SubAgent hit HITL interrupt, needs approval
+  - `{:ok, text}` - SubAgent completed, `text` is its final message
+  - `{:ok, text, %LangChain.Message.ToolResult{}}` - a SubAgent configured with
+    `:until_tool` or `:until_tool_success` completed by calling that tool. The
+    struct is the tool's result, and its `processed_content` holds the Elixir
+    value the tool returned as the third element of `{:ok, text, value}`. Use it
+    to get structured data out of a SubAgent
+  - `{:interrupt, message, interrupt_data}` - SubAgent needs a human decision,
+    or halted. Return it from the tool unchanged
   - `{:error, reason}` - Failed to start or execute SubAgent
 
   ## Example
 
-  Using from a custom tool function:
+  A middleware with a tool that runs a SubAgent and uses the structured result:
 
-      def my_research_tool_function(args, context) do
-        # Build config from middleware state
-        subagent_config = %{
-          agent_map: context.subagent_map,
-          descriptions: context.subagent_descriptions,
-          agent_id: context.agent_id,
-          model: context.model
-        }
+      defmodule MyApp.Middleware.Research do
+        @behaviour Sagents.Middleware
 
-        # Prepare arguments
-        task_args = %{
-          "instructions" => "Research quantum computing developments",
-          "task_name" => "research"
-        }
+        alias LangChain.Function
+        alias LangChain.Message.ToolResult
+        alias Sagents.Middleware.SubAgent, as: SubAgentMiddleware
+        alias Sagents.SubAgent
 
-        # Start SubAgent
-        case SubAgent.start_subagent(
-          "Research quantum computing developments",
-          "researcher",
-          task_args,
-          context,
-          subagent_config
-        ) do
-          {:ok, result} ->
-            {:ok, "Research complete: " <> result}
+        @impl true
+        def init(opts) do
+          researcher =
+            SubAgent.Config.new!(%{
+              name: "researcher",
+              description: "Researches one topic",
+              instructions: "Research the topic, then call submit_findings.",
+              tools: [search_tool(), submit_tool()],
+              until_tool_success: "submit_findings",
+              # The complete list. Nothing is inherited from the parent.
+              middleware: [{Sagents.Middleware.ProcessContext, propagators: [...]}]
+            })
 
-          {:interrupt, interrupt_data} ->
-            # Propagate interrupt to parent
-            {:interrupt, interrupt_data}
-
-          {:error, reason} ->
-            {:error, "Failed to research: " <> reason}
+          # `:agent_id` and `:model` are added to every middleware's options.
+          SubAgentMiddleware.init(
+            agent_id: Keyword.fetch!(opts, :agent_id),
+            model: Keyword.fetch!(opts, :model),
+            subagents: [researcher]
+          )
         end
+
+        @impl true
+        def tools(subagent_config) do
+          [
+            Function.new!(%{
+              name: "research",
+              description: "Research a topic",
+              parameters_schema: %{
+                type: "object",
+                properties: %{"topic" => %{type: "string"}},
+                required: ["topic"]
+              },
+              async: true,
+              function: &research(&1, &2, subagent_config)
+            })
+          ]
+        end
+
+        defp research(%{"topic" => topic}, context, subagent_config) do
+          case SubAgentMiddleware.start_subagent(topic, "researcher", %{}, context, subagent_config) do
+            {:ok, _text, %ToolResult{processed_content: findings}} ->
+              {:ok, "Found \#{length(findings)} sources", findings}
+
+            other ->
+              other
+          end
+        end
+
+        defp submit_tool do
+          Function.new!(%{
+            name: "submit_findings",
+            # ...
+            function: fn %{"findings" => findings}, _context ->
+              {:ok, "Submitted", findings}
+            end
+          })
+        end
+
+        # ...
       end
 
   ## Notes
@@ -838,9 +879,25 @@ defmodule Sagents.Middleware.SubAgent do
   - SubAgents run in isolated process contexts with their own conversation
     history
   - Parent only sees final result, not intermediate reasoning (token efficient)
-  - HITL interrupts from SubAgents automatically propagate to parent
-  - For "general-purpose" type, tools and middleware are inherited from parent
-  - SubAgents are supervised and cleaned up automatically
+  - The SubAgent's tools receive the parent's `context.scope` and
+    `tool_context`
+  - For "general-purpose" type, tools and middleware are inherited from parent.
+    A configured SubAgent gets **only the middleware its config lists**. If its
+    tools rely on process state carried by `Sagents.Middleware.ProcessContext`,
+    such as a tenant or a trace, list that middleware in the config
+  - The call blocks until the SubAgent finishes and **has no timeout** of its
+    own. Set `:max_runs` in the config to limit the work. An `async: true` tool
+    is also subject to the agent's `:async_tool_timeout`
+  - Killing the calling process **does not stop the SubAgent**. It runs under
+    the agent's own supervisor, and keeps calling the model until it finishes,
+    or until the parent's run fails or is cancelled. Don't call this from a
+    task that you may time out yourself
+  - Cancelling the parent's run stops the SubAgent. The tool call that started
+    it is reported as `:cancelled` under its own name
+  - The SubAgent's token usage is recorded against the tool call in
+    `context.tool_call_id`
+  - After a human decision, the SubAgent's result goes straight to the parent
+    agent. The rest of the calling tool's function does not run
   """
   @spec start_subagent(String.t(), String.t(), args :: map(), context :: map(), config :: map()) ::
           {:ok, String.t()}

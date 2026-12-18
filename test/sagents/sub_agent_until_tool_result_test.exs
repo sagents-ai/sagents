@@ -8,17 +8,23 @@ defmodule Sagents.SubAgentUntilToolResultTest do
   *tool* message — never the assistant message that a stubbed chain returns.
   """
 
-  use ExUnit.Case, async: true
+  use Sagents.BaseCase, async: false
   use Mimic
 
   alias Sagents.Agent
+  alias Sagents.AgentServer
+  alias Sagents.State
   alias Sagents.SubAgent
+  alias Sagents.SubAgentsDynamicSupervisor
+  alias Sagents.TestingHelpers.TestResearchMiddleware
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.Function
   alias LangChain.Message
   alias LangChain.Message.ContentPart
   alias LangChain.Message.ToolCall
+  alias LangChain.TokenUsage
 
+  setup :set_mimic_global
   setup :verify_on_exit!
 
   defp test_model do
@@ -146,6 +152,67 @@ defmodule Sagents.SubAgentUntilToolResultTest do
 
       assert {:ok, %SubAgent{status: :completed} = completed} = SubAgent.execute(subagent)
       assert {:ok, "all done"} = SubAgent.extract_result(completed)
+    end
+  end
+
+  describe "start_subagent/5 called from a custom tool" do
+    test "hands the tool the submit tool's processed_content and records the usage" do
+      agent_id = "research-#{System.unique_integer([:positive])}"
+
+      agent =
+        Agent.new!(
+          %{agent_id: agent_id, model: test_model(), middleware: [TestResearchMiddleware]},
+          replace_default_middleware: true
+        )
+
+      call = fn id, name, args ->
+        ToolCall.new!(%{call_id: id, name: name, arguments: args})
+      end
+
+      # The parent, then the sub-agent, then the parent with the tool's result.
+      ChatAnthropic
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok,
+         Message.new_assistant!(%{tool_calls: [call.("tc_1", "research", %{"topic" => "wind"})]})}
+      end)
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok,
+         Message.new_assistant!(%{
+           tool_calls: [call.("sub_1", "submit_findings", %{"findings" => ["a", "b"]})],
+           metadata: %{usage: TokenUsage.new!(%{input: 700, output: 30})}
+         })}
+      end)
+      |> expect(:call, fn _model, _messages, _tools ->
+        {:ok, Message.new_assistant!(%{content: "Two sources."})}
+      end)
+
+      start_supervised!({SubAgentsDynamicSupervisor, agent_id: agent_id})
+
+      start_supervised!(
+        {AgentServer,
+         agent: agent,
+         initial_state: State.new!(%{messages: [Message.new_user!("Research wind")]}),
+         name: AgentServer.get_name(agent_id)}
+      )
+
+      {:ok, _pid, _ref} = AgentServer.subscribe(agent_id)
+      # Subscribing reports the current status.
+      assert_receive {:agent, {:status_changed, :idle, nil}}
+
+      :ok = AgentServer.execute(agent_id)
+      assert_receive {:agent, {:status_changed, :idle, nil}}, 2_000
+
+      tool_message = Enum.find(AgentServer.get_state(agent_id).messages, &(&1.role == :tool))
+
+      assert [%{tool_call_id: "tc_1", name: "research", is_error: false} = result] =
+               tool_message.tool_results
+
+      assert ContentPart.content_to_string(result.content) == "Found 2 sources"
+
+      # Elixir terms, which the model's JSON arguments could not hold.
+      assert result.processed_content == [finding: "a", finding: "b"]
+
+      assert %TokenUsage{input: 700, output: 30} = tool_message.metadata.subagent_usage
     end
   end
 end

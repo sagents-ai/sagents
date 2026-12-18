@@ -64,6 +64,23 @@ defmodule <%= @repo %>.Migrations.Create<%= Macro.camelize(@table_prefix) %>Pers
     # Grouping a transcript by user request
     create index(:<%= @table_prefix %>display_messages, [:conversation_id, :user_request_seq])
 
+    # Full-text search over user and assistant text. PostgreSQL uses this index
+    # only for a query with the same expression and the same WHERE conditions,
+    # so they must match `search_conversations/3` in the context, the language
+    # included.
+    #
+    # The text is cut because a `tsvector` can't be larger than 1 MB. Without
+    # the cut, saving a very large message would fail.
+    execute(
+      """
+      CREATE INDEX <%= @table_prefix %>display_messages_search_index
+        ON <%= @table_prefix %>display_messages
+        USING gin (to_tsvector('english'::regconfig, left(content->>'text', 100000)))
+        WHERE content_type = 'text' AND message_type IN ('user', 'assistant')
+      """,
+      "DROP INDEX <%= @table_prefix %>display_messages_search_index"
+    )
+
     # User requests ledger (one row per finished user request)
     create table(:<%= @table_prefix %>user_requests, primary_key: false) do
       add :id, :binary_id, primary_key: true

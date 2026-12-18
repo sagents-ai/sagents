@@ -3906,28 +3906,29 @@ defmodule Sagents.AgentServer do
         :ok
 
       sup_pid ->
-        children = DynamicSupervisor.which_children(sup_pid)
+        child_pids =
+          for {_id, child_pid, :worker, _mods} when is_pid(child_pid) <-
+                DynamicSupervisor.which_children(sup_pid),
+              do: child_pid
 
-        Enum.each(children, fn
-          {_id, child_pid, :worker, _mods} when is_pid(child_pid) ->
-            cancel_subagent_child(server_state, child_pid, sup_pid)
+        # Read from the sub-agents' process dictionaries BEFORE they are
+        # terminated -- Process.info doesn't go through the message queue, so it
+        # works even when a process is blocked in an LLM call.
+        tool_call_ids = child_pids |> Enum.map(&read_tool_call_id/1) |> Enum.filter(&is_binary/1)
 
-          _other ->
-            :ok
-        end)
+        Enum.each(child_pids, &cancel_subagent_child(server_state, &1, sup_pid))
 
-        :ok
+        # A custom tool can start several sub-agents in one call. The call is
+        # reported once.
+        tool_call_ids
+        |> Enum.uniq()
+        |> Enum.each(&report_cancelled_tool_call(server_state, &1))
     end
   catch
     :exit, _reason -> :ok
   end
 
   defp cancel_subagent_child(server_state, child_pid, sup_pid) do
-    # Snapshot the tool_call_id from the sub-agent's process dictionary BEFORE
-    # we terminate it -- Process.info doesn't go through the message queue, so
-    # it works even when the process is blocked in an LLM call.
-    tool_call_id = read_tool_call_id(child_pid)
-
     broadcast_ok =
       try do
         GenServer.call(child_pid, :prepare_cancel, 300) == :ok
@@ -3941,18 +3942,6 @@ defmodule Sagents.AgentServer do
       broadcast_fallback_subagent_cancel(server_state, child_pid)
     end
 
-    # Update the main agent's "task" tool-call display message to :cancelled
-    # so the chat UI stops showing a spinner for work that was abandoned.
-    # Fires the :tool_execution_update broadcast AND persists via
-    # DisplayMessagePersistence (if configured), mirroring the normal tool
-    # completion path.
-    if is_binary(tool_call_id) do
-      broadcast_tool_event(server_state, :cancelled, %{
-        call_id: tool_call_id,
-        name: "task"
-      })
-    end
-
     case DynamicSupervisor.terminate_child(sup_pid, child_pid) do
       :ok -> :ok
       {:error, :not_found} -> :ok
@@ -3961,6 +3950,33 @@ defmodule Sagents.AgentServer do
     :exit, _reason -> :ok
   end
 
+  # Update the display message of the tool call that started a sub-agent to
+  # :cancelled so the chat UI stops showing a spinner for work that was
+  # abandoned. Fires the :tool_execution_update broadcast AND persists via
+  # DisplayMessagePersistence (if configured), mirroring the normal tool
+  # completion path.
+  defp report_cancelled_tool_call(server_state, tool_call_id) do
+    broadcast_tool_event(server_state, :cancelled, %{
+      call_id: tool_call_id,
+      name: tool_call_name(server_state.state.messages, tool_call_id) || "task"
+    })
+  end
+
+  # The name of the tool the model called with this id. Newest message first:
+  # the call being cancelled is in the turn that is running.
+  defp tool_call_name(messages, tool_call_id) do
+    messages
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      %LangChain.Message{role: :assistant, tool_calls: calls} when is_list(calls) ->
+        Enum.find_value(calls, &if(&1.call_id == tool_call_id, do: &1.name))
+
+      _other ->
+        nil
+    end)
+  end
+
+  # The id of the tool call that started a sub-agent, or nil.
   defp read_tool_call_id(pid) do
     case Process.info(pid, :dictionary) do
       {:dictionary, dict} -> Keyword.get(dict, :tool_call_id)

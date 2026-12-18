@@ -12,6 +12,8 @@ defmodule <%= @context_module %> do
 
   The generated code uses generic scope filtering. Customize `scope_query/2`,
   `scope_conversation_query/2`, and `get_owner_id/1` to match your Scope struct.
+  To leave some conversations out of search and history, customize
+  the `searchable_query` filter.
 
   ## Multi-Content Type Support
 
@@ -60,10 +62,16 @@ defmodule <%= @context_module %> do
   Gets a conversation by ID, scoped to the given context.
 
   Returns `{:ok, conversation}` or `{:error, :not_found}`.
+
+  ## Options
+
+    * `:searchable` - When `true`, only a conversation that
+      `search_conversations/3` can find. See the `searchable_query` comment
   """
-  def get_conversation(%Scope{} = scope, id) do
-    Conversation
+  def get_conversation(%Scope{} = scope, id, opts \\ []) do
+    from(c in Conversation, as: :conversation)
     |> scope_query(scope)
+    |> searchable_if(opts)
     |> Repo.get(id)
     |> case do
       nil -> {:error, :not_found}
@@ -84,13 +92,25 @@ defmodule <%= @context_module %> do
 
     * `:limit` - Maximum number of conversations to return (default: 50)
     * `:offset` - Number of conversations to skip (default: 0)
+    * `:since` - A `DateTime`. Leaves out conversations whose latest message is
+      older
+    * `:searchable` - When `true`, only conversations that
+      `search_conversations/3` can find. See the `searchable_query` comment
   """
   def list_conversations(%Scope{} = scope, opts \\ []) do
     limit = Keyword.get(opts, :limit, 50)
     offset = Keyword.get(opts, :offset, 0)
+    base = from(c in Conversation, as: :conversation)
 
-    Conversation
+    query =
+      case Keyword.get(opts, :since) do
+        nil -> base
+        since -> where(base, [c], c.last_message_at >= ^since)
+      end
+
+    query
     |> scope_query(scope)
+    |> searchable_if(opts)
     |> order_by([c], desc: c.last_message_at, desc: c.inserted_at)
     |> limit(^limit)
     |> offset(^offset)
@@ -353,6 +373,7 @@ defmodule <%= @context_module %> do
     * `after: id` - the `:limit` rows just after the cursor
     * `around: id` - the cursor row, with up to `div(limit, 2)` rows before it
       and the rest of the limit after it
+    * `from: :start` - the oldest `:limit` rows, with no cursor
     * none - the newest `:limit` rows
 
   `:limit` is required and must be a positive integer.
@@ -391,9 +412,12 @@ defmodule <%= @context_module %> do
   end
 
   defp page_cursor(conversation_id, opts) do
-    case Keyword.take(opts, [:before, :after, :around]) do
+    case Keyword.take(opts, [:before, :after, :around, :from]) do
       [] ->
         {:ok, :latest}
+
+      [from: :start] ->
+        {:ok, :earliest}
 
       [{direction, id}] ->
         case display_message_in(conversation_id, id) do
@@ -403,8 +427,8 @@ defmodule <%= @context_module %> do
 
       cursors ->
         raise ArgumentError,
-              "load_display_messages_page/3 takes at most one of :before, :after " <>
-                "and :around, got: " <> inspect(cursors)
+              "load_display_messages_page/3 takes at most one of :before, :after, " <>
+                ":around and from: :start, got: " <> inspect(cursors)
     end
   end
 
@@ -426,6 +450,11 @@ defmodule <%= @context_module %> do
   defp load_page(conversation_id, :latest, limit) do
     {rows, more_before?} = rows_before(conversation_id, nil, limit)
     %{messages: rows, more_before?: more_before?, more_after?: false}
+  end
+
+  defp load_page(conversation_id, :earliest, limit) do
+    {rows, more_after?} = rows_after(conversation_id, nil, limit)
+    %{messages: rows, more_before?: false, more_after?: more_after?}
   end
 
   # The cursor row lies after a `before:` page and before an `after:` page, so
@@ -514,6 +543,8 @@ defmodule <%= @context_module %> do
   end
 
   # `(inserted_at, sequence, id) > cursor`. See `before_cursor/2`.
+  defp after_cursor(query, nil), do: query
+
   defp after_cursor(query, %DisplayMessage{inserted_at: at, sequence: seq, id: id}) do
     where(
       query,
@@ -865,20 +896,270 @@ defmodule <%= @context_module %> do
     end
   end
 
-  @doc """
-  Searches message content across all types, within the scope's conversations.
-  """
-  def search_messages(%Scope{} = scope, search_term) do
-    owner_id = get_owner_id(scope)
+  #
+  # Conversation search
+  #
 
+  # The text the search covers. PostgreSQL uses the search index only for this
+  # exact expression, so a change here needs a matching change to the index.
+  # The same is true of the row conditions in `matching_rows/4`.
+  defmacrop search_vector(message) do
+    quote do
+      fragment(
+        "to_tsvector('english'::regconfig, left(?->>'text', 100000))",
+        unquote(message).content
+      )
+    end
+  end
+
+  # How many matching rows, and how many matching titles, are ranked before
+  # they are grouped by conversation.
+  @search_candidates 200
+
+  @doc """
+  Searches the text of the scope's conversations, and their titles.
+
+  Matches user and assistant text. Tool calls, tool results, thinking and
+  narration are not searched. A row is searchable as soon as it is saved, so a
+  conversation whose last user request is still open is found too.
+
+  A conversation matches when it contains **any** word of `query`, in any
+  grammatical form (`upgrade` finds "upgrading"). Conversations with more of
+  the words, and more recent ones, come first. Words in double quotes match as
+  a phrase. `query` can be a whole sentence, or alternatives separated by `|`.
+
+  ## Options
+
+    * `:since` - A `DateTime`. Leaves out conversations whose latest message is
+      older
+    * `:limit` - Maximum number of conversations to return (default: 8)
+    * `:fragments_per_conversation` - Maximum number of excerpts for each
+      conversation (default: 3)
+    * `:exclude_conversation_ids` - Conversations to leave out (default: `[]`)
+
+  ## Returns
+
+  A list of maps, best match first:
+
+      %{
+        conversation_id: id,
+        title: "macOS upgrades",
+        last_message_at: ~U[...],
+        score: 0.06,
+        fragments: [
+          %{
+            display_message_id: id,
+            user_request_seq: 3,
+            role: :user,
+            text: "an excerpt around the matching words",
+            inserted_at: ~U[...],
+            score: 0.06
+          }
+        ]
+      }
+
+  A conversation that matches by its title alone has `fragments: []`.
+
+  `score` only orders the results of one call. Scores from two calls can't be
+  compared, and there is no value that means "a good match".
+  """
+  @spec search_conversations(Scope.t(), String.t(), keyword()) :: [map()]
+  def search_conversations(%Scope{} = scope, query, opts \\ []) when is_binary(query) do
+    case search_terms(query) do
+      "" ->
+        []
+
+      terms ->
+        since = Keyword.get(opts, :since)
+        excluded = Keyword.get(opts, :exclude_conversation_ids, [])
+        limit = Keyword.get(opts, :limit, 8)
+        per_conversation = Keyword.get(opts, :fragments_per_conversation, 3)
+
+        rows = matching_rows(scope, terms, since, excluded)
+        titles = matching_titles(scope, terms, since, excluded)
+
+        rows
+        |> group_matches(titles)
+        |> Enum.take(limit)
+        |> put_fragments(terms, per_conversation)
+    end
+  end
+
+  # Turns free text into a query that matches any of its words.
+  # `websearch_to_tsquery` requires every word unless they are joined by `or`.
+  defp search_terms(query) do
+    ~r/"[^"]+"|[^\s|"]+/u
+    |> Regex.scan(query)
+    |> List.flatten()
+    # A leading "-" means "not" to websearch_to_tsquery.
+    |> Enum.map(&String.trim_leading(&1, "-"))
+    |> Enum.reject(&(&1 == "" or String.downcase(&1) == "or"))
+    |> Enum.join(" or ")
+  end
+
+  # `ts_rank` rather than `ts_rank_cd`: in an any-word query, `ts_rank_cd` adds
+  # up every occurrence, so a row repeating one common word outranks a row with
+  # several of the words.
+  defp matching_rows(scope, terms, since, excluded) do
     from(m in DisplayMessage,
       join: c in Conversation,
       on: m.conversation_id == c.id,
-      where: c.<%= @owner_field %> == ^owner_id,
-      where: fragment("?::text ILIKE ?", m.content, ^"%#{search_term}%")
+      as: :conversation,
+      where: m.content_type == "text" and m.message_type in ["user", "assistant"],
+      where: fragment("? @@ websearch_to_tsquery('english', ?)", search_vector(m), ^terms),
+      where: fragment("?->>'utterance' IS DISTINCT FROM 'narration'", m.content)
     )
+    |> scope_conversation_query(scope)
+    |> search_filters(since, excluded)
+    |> select([m, c], %{
+      display_message_id: m.id,
+      conversation_id: c.id,
+      title: c.title,
+      last_message_at: c.last_message_at,
+      user_request_seq: m.user_request_seq,
+      role: m.message_type,
+      inserted_at: m.inserted_at,
+      score:
+        selected_as(
+          fragment("ts_rank(?, websearch_to_tsquery('english', ?))", search_vector(m), ^terms),
+          :score
+        )
+    })
+    |> order_by([row], desc: selected_as(:score), desc: row.inserted_at)
+    |> limit(@search_candidates)
     |> Repo.all()
   end
+
+  defp matching_titles(scope, terms, since, excluded) do
+    from(c in Conversation, as: :conversation)
+    |> scope_query(scope)
+    |> search_filters(since, excluded)
+    |> where(
+      [c],
+      fragment(
+        "to_tsvector('english'::regconfig, ?) @@ websearch_to_tsquery('english', ?)",
+        c.title,
+        ^terms
+      )
+    )
+    |> select([c], %{
+      conversation_id: c.id,
+      title: c.title,
+      last_message_at: c.last_message_at,
+      score:
+        selected_as(
+          fragment(
+            "ts_rank(to_tsvector('english'::regconfig, ?), websearch_to_tsquery('english', ?))",
+            c.title,
+            ^terms
+          ),
+          :score
+        )
+    })
+    |> order_by([c], desc: selected_as(:score), desc: c.last_message_at)
+    |> limit(@search_candidates)
+    |> Repo.all()
+  end
+
+  defp search_filters(query, since, excluded) do
+    query = searchable_query(query)
+
+    query =
+      if since,
+        do: where(query, [conversation: c], c.last_message_at >= ^since),
+        else: query
+
+    if excluded == [],
+      do: query,
+      else: where(query, [conversation: c], c.id not in ^excluded)
+  end
+
+  # One entry for each conversation, best first, with its rows best first. A
+  # conversation that matches by its title alone comes after every conversation
+  # with a match in its text: a title is written from the first message and goes
+  # stale as the conversation moves on.
+  defp group_matches(rows, titles) do
+    now = DateTime.utc_now()
+    rows_by_id = Enum.group_by(rows, & &1.conversation_id)
+    titles_by_id = Enum.group_by(titles, & &1.conversation_id)
+
+    (rows ++ titles)
+    |> Enum.uniq_by(& &1.conversation_id)
+    |> Enum.map(fn %{conversation_id: id} = match ->
+      matched_rows = Map.get(rows_by_id, id, [])
+      scores = Enum.map(matched_rows ++ Map.get(titles_by_id, id, []), & &1.score)
+
+      %{
+        conversation_id: id,
+        title: match.title,
+        last_message_at: match.last_message_at,
+        score: conversation_score(scores, match.last_message_at, now),
+        fragments: matched_rows
+      }
+    end)
+    |> Enum.sort_by(&{&1.fragments != [], &1.score}, :desc)
+  end
+
+  # The best match counts in full. Each further match adds 5%, up to 25%, so a
+  # long conversation does not win by length. A conversation counts half as
+  # much after a week, a third after two.
+  defp conversation_score(scores, last_message_at, now) do
+    bonus = min(0.05 * (length(scores) - 1), 0.25)
+    age_days = max(DateTime.diff(now, last_message_at, :second), 0) / 86_400
+
+    Enum.max(scores) * (1 + bonus) / (1 + age_days / 7)
+  end
+
+  # Excerpts are cut only for the rows being returned: `ts_headline` parses the
+  # whole text again, which is too slow to do for every match.
+  defp put_fragments(conversations, terms, per_conversation) do
+    conversations =
+      Enum.map(conversations, fn conversation ->
+        Map.update!(conversation, :fragments, &Enum.take(&1, per_conversation))
+      end)
+
+    excerpts =
+      conversations
+      |> Enum.flat_map(& &1.fragments)
+      |> Enum.map(& &1.display_message_id)
+      |> load_excerpts(terms)
+
+    Enum.map(conversations, fn conversation ->
+      Map.update!(conversation, :fragments, fn rows ->
+        # A row deleted since it matched has no excerpt.
+        for %{display_message_id: id} = row <- rows, is_map_key(excerpts, id) do
+          %{
+            display_message_id: id,
+            user_request_seq: row.user_request_seq,
+            role: search_role(row.role),
+            text: excerpts[id],
+            inserted_at: row.inserted_at,
+            score: row.score
+          }
+        end
+      end)
+    end)
+  end
+
+  defp load_excerpts([], _terms), do: %{}
+
+  defp load_excerpts(ids, terms) do
+    from(m in DisplayMessage,
+      where: m.id in ^ids,
+      select:
+        {m.id,
+         fragment(
+           "ts_headline('english', left(?->>'text', 100000), websearch_to_tsquery('english', ?), 'StartSel=\"\", StopSel=\"\", MaxFragments=2')",
+           m.content,
+           ^terms
+         )}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp search_role("user"), do: :user
+  defp search_role("assistant"), do: :assistant
 
   #
   # Private Helpers
@@ -900,6 +1181,23 @@ defmodule <%= @context_module %> do
   defp scope_query(query, %Scope{} = scope) do
     owner_id = get_owner_id(scope)
     from q in query, where: q.<%= @owner_field %> == ^owner_id
+  end
+
+  # The conversations that `search_conversations/3` searches, and that the
+  # History middleware's search module lists and reads, out of the ones the
+  # scope can see. All three go through this one filter, so a conversation that
+  # search hides can't be read by its id either. `query` has the conversation
+  # bound as `:conversation`.
+  #
+  # CUSTOMIZE to leave conversations out of history, such as archived ones:
+  #
+  #   defp searchable_query(query) do
+  #     where(query, [conversation: c], is_nil(c.archived_at))
+  #   end
+  defp searchable_query(query), do: query
+
+  defp searchable_if(query, opts) do
+    if Keyword.get(opts, :searchable, false), do: searchable_query(query), else: query
   end
 
   # Scope a query that has already joined to Conversation. Applies the tenant
