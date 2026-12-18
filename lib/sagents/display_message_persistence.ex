@@ -135,11 +135,19 @@ defmodule Sagents.DisplayMessagePersistence do
 
     | Status | Fields |
     |--------|--------|
-    | `:executing` | `%{call_id: "...", name: "...", display_text: "..."}` |
-    | `:completed` | `%{call_id: "...", name: "...", result: "..."}` |
+    | `:executing` | `%{call_id: "...", name: "...", display_text: "...", arguments: %{}}` |
+    | `:completed` | `%{call_id: "...", name: "...", result: "...", display_data: term()}` |
     | `:failed` | `%{call_id: "...", name: "...", error: "..."}` |
     | `:interrupted` | `%{call_id: "...", display_text: "..."}` |
     | `:cancelled` | `%{call_id: "...", name: "..."}` |
+
+    On `:completed`, `display_data` is the tool result's `display_data`:
+    structured data the tool gives a UI to show the call with, such as the
+    candidates a search found. Its shape is the tool's own, so match on `name`
+    to read it. It is `nil` for most tools, and on the `:completed` updates for
+    an answered question or a resolved sub-agent approval. The tool result
+    does not keep it in storage, so store it here for the call to show it
+    after a reload.
 
   - `context` — Map with `:agent_id`, `:conversation_id`, and `:user_request_seq`
 

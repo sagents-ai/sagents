@@ -50,7 +50,8 @@ defmodule Sagents.MixProject do
   defp deps do
     [
       # Core dependency - the LangChain library
-      {:langchain, ">= 0.17.0"},
+      # Unreleased: ToolResult.display_data. Set to the release that ships it.
+      {:langchain, github: "brainlid/langchain", branch: "tool-result-display-data"},
       # {:langchain, path: "../my_langchain"},
 
       # Required dependencies
