@@ -902,7 +902,7 @@ defmodule Sagents.Middleware.SubAgent do
   @spec start_subagent(String.t(), String.t(), args :: map(), context :: map(), config :: map()) ::
           {:ok, String.t()}
           | {:ok, String.t(), term()}
-          | {:interrupt, map()}
+          | {:interrupt, String.t(), map()}
           | {:error, String.t()}
   def start_subagent(instructions, task_name, args, context, config) do
     Logger.debug("Starting SubAgent: #{task_name}")
