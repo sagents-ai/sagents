@@ -371,6 +371,11 @@ defmodule Sagents.AgentServer do
       # message rather than growing a list. The GenServer already serializes every
       # write, so the merge needs no coordination.
       pending_message: nil,
+      # Metadata that middleware messages wrote while a run was going, by key.
+      # The run works on its own copy of the state, and its result replaces
+      # `state` wholesale, so these are put back on top of that result. A title
+      # that a background task delivers mid-run would be lost otherwise.
+      run_metadata: %{},
       # The display rows of the latest message that could be the current
       # user request's final answer, as `{seq, rows}`. A later candidate replaces
       # it; completion reports it. Not persisted: after a restart the report
@@ -2109,7 +2114,8 @@ defmodule Sagents.AgentServer do
       server_state
       | status: :running,
         interrupt_data: nil,
-        execution_seq: server_state.execution_seq + 1
+        execution_seq: server_state.execution_seq + 1,
+        run_metadata: %{}
     }
 
     new_state =
@@ -3054,7 +3060,10 @@ defmodule Sagents.AgentServer do
         case Middleware.apply_handle_message(message, server_state.state, entry) do
           {:ok, updated_state} ->
             # Update server state
-            new_server_state = %{server_state | state: updated_state}
+            new_server_state =
+              %{server_state | state: updated_state}
+              |> note_run_metadata(server_state.state, updated_state)
+
             # if debug pubsub is enabled, it will be notified.
             broadcast_debug_event(
               new_server_state,
@@ -3089,7 +3098,7 @@ defmodule Sagents.AgentServer do
 
     case offered do
       {state, true} ->
-        {:noreply, %{server_state | state: state}}
+        {:noreply, %{server_state | state: state} |> note_run_metadata(server_state.state, state)}
 
       {_state, false} ->
         Logger.debug("AgentServer received unexpected message: #{inspect(message)}")
@@ -3633,7 +3642,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :idle,
-          state: new_state,
+          state: with_run_metadata(new_state, server_state),
           error: nil
       })
 
@@ -3689,7 +3698,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :interrupted,
-          state: interrupted_state,
+          state: with_run_metadata(interrupted_state, server_state),
           interrupt_data: interrupt_data
       })
 
@@ -3732,7 +3741,7 @@ defmodule Sagents.AgentServer do
       attach_subagent_usage(%{
         server_state
         | status: :paused,
-          state: paused_state,
+          state: with_run_metadata(paused_state, server_state),
           error: nil
       })
 
@@ -3790,6 +3799,30 @@ defmodule Sagents.AgentServer do
 
     {:noreply, %{updated_state | task: nil}}
   end
+
+  # Records the metadata a middleware message changed, while a run is going.
+  # Between runs the live state is the one the next run starts from, and
+  # nothing needs recording.
+  defp note_run_metadata(%ServerState{status: :running} = server_state, before, updated) do
+    changed =
+      for {key, value} <- updated.metadata,
+          Map.get(before.metadata, key, {__MODULE__, :absent}) != value,
+          into: %{},
+          do: {key, value}
+
+    %{server_state | run_metadata: Map.merge(server_state.run_metadata, changed)}
+  end
+
+  defp note_run_metadata(server_state, _before, _updated), do: server_state
+
+  # A run's result carries the metadata of the state it started from. What
+  # middleware messages wrote since then is newer, and goes on top.
+  defp with_run_metadata(%State{} = state, %ServerState{run_metadata: run_metadata})
+       when map_size(run_metadata) == 0,
+       do: state
+
+  defp with_run_metadata(%State{} = state, %ServerState{run_metadata: run_metadata}),
+    do: %{state | metadata: Map.merge(state.metadata, run_metadata)}
 
   # Broadcast state changes - broadcasts todos and debug state update
   defp broadcast_state_changes(%ServerState{} = server_state, %State{} = new_state) do
@@ -4730,7 +4763,8 @@ defmodule Sagents.AgentServer do
     new_state = %{
       server_state
       | execution_seq: server_state.execution_seq + 1,
-        status: :running
+        status: :running,
+        run_metadata: %{}
     }
 
     pubsub_callbacks = build_pubsub_callbacks(new_state)
