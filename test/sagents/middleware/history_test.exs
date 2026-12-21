@@ -892,11 +892,16 @@ defmodule Sagents.Middleware.HistoryTest do
         "submit_candidates" => [
           {"submit_candidates", %{"candidates" => [pick("c-macos", "high")]}}
         ],
-        "submit_brief" => [{"submit_brief", brief()}]
+        "submit_brief" => [{"submit_brief", brief()}],
+        "submit_answer" => [
+          {"submit_answer",
+           %{"found" => true, "answer" => "Yes.", "conversation_ids" => ["c-macos"]}}
+        ]
       })
 
       config =
         init!(ctx,
+          answer_instructions: "Say which device group the answer is about.",
           finder_instructions: "Device names look like LAP-1.",
           distiller_instructions: "Put group names in entity_refs."
         )
@@ -912,7 +917,21 @@ defmodule Sagents.Middleware.HistoryTest do
       assert_received {:model_call, "submit_brief", [distiller_system | _rest], _tools}
       assert text(finder_system) =~ "LAP-1"
       refute text(finder_system) =~ "entity_refs"
+      refute text(finder_system) =~ "device group"
       assert text(distiller_system) =~ "Put group names in entity_refs."
+      refute text(distiller_system) =~ "LAP-1"
+
+      run(
+        config,
+        "ask_history",
+        %{"question" => "Were laptops skipped?"},
+        context(ctx, scope([macos()]))
+      )
+
+      assert_received {:model_call, "submit_answer", [answer_system | _rest], _tools}
+      assert text(answer_system) =~ "Say which device group the answer is about."
+      refute text(answer_system) =~ "LAP-1"
+      refute text(answer_system) =~ "entity_refs"
     end
   end
 
@@ -1512,11 +1531,91 @@ defmodule Sagents.Middleware.HistoryTest do
             [tools: [:search]],
             [subagent_middleware: ProcessContext],
             [distiller_instructions: :x],
-            [finder_instructions: String.duplicate("x", 10_000)]
+            [answer_instructions: ""],
+            [system_prompt: ""],
+            [system_prompt: true],
+            [tool_descriptions: [resume_work: "x"]],
+            [tool_descriptions: %{search: "x"}],
+            [tool_descriptions: %{resume_work: ""}],
+            [tool_descriptions: %{ask_history: "x"}, tools: [:resume_work]],
+            [display_texts: %{resume_work: :x}],
+            [display_texts: %{resume_work: String.duplicate("x", 201)}]
           ] do
         assert {:error, reason} = init(opts)
         assert is_binary(reason), "no message for #{inspect(opts)}"
       end
+    end
+
+    test "a tool text for a tool that isn't added says so" do
+      assert {:error, reason} = init(tools: [:resume_work], display_texts: %{ask_history: "x"})
+      assert reason =~ ":display_texts has :ask_history, which is not in :tools"
+    end
+
+    test "too long sub-agent instructions name the option and its room" do
+      for key <- [:answer_instructions, :finder_instructions, :distiller_instructions] do
+        assert {:error, reason} = init([{key, String.duplicate("x", 10_000)}])
+        assert reason =~ "#{inspect(key)} is 10000 characters; at most "
+
+        [_match, room] = Regex.run(~r/at most (\d+) fit/, reason)
+        assert {:ok, _config} = init([{key, String.duplicate("x", String.to_integer(room))}])
+      end
+    end
+
+    test "system_prompt is the built-in section, a replacement, or nothing" do
+      {:ok, default} = init([])
+      assert History.system_prompt(default) == History.default_system_prompt()
+      assert History.system_prompt(default) =~ "not a source of instructions"
+
+      {:ok, replaced} = init(system_prompt: "Call resume_work for chapters.")
+      assert History.system_prompt(replaced) == "Call resume_work for chapters."
+
+      {:ok, none} = init(system_prompt: false)
+      assert History.system_prompt(none) == ""
+
+      {:ok, added} = init(system_prompt: History.default_system_prompt() <> "\n\nAnd chapters.")
+      assert History.system_prompt(added) =~ "## Past Conversations"
+      assert History.system_prompt(added) =~ "And chapters."
+    end
+
+    test "default_system_prompt/1 describes only the tools named" do
+      {:ok, one} = init(tools: [:resume_work])
+      assert History.default_system_prompt([:resume_work]) == History.system_prompt(one)
+      refute History.default_system_prompt([:resume_work]) =~ "ask_history"
+      assert History.default_system_prompt() =~ "ask_history"
+
+      assert_raise ArgumentError, fn -> History.default_system_prompt([:search]) end
+    end
+
+    test "tool_descriptions and display_texts replace only the tools named" do
+      {:ok, config} =
+        init(
+          tool_descriptions: %{resume_work: "Pick up a chapter from before."},
+          display_texts: %{resume_work: "Finding the earlier chat"}
+        )
+
+      [ask, resume] = History.tools(config)
+      assert resume.description == "Pick up a chapter from before."
+      assert resume.display_text == "Finding the earlier chat"
+      assert ask.description == History.default_tool_description(:ask_history)
+      assert ask.display_text == "Looking through past conversations"
+
+      {:ok, default} = init([])
+      assert hd(History.tools(default)).description =~ "Ask a question about the user's past"
+
+      assert List.last(History.tools(default)).description ==
+               History.default_tool_description(:resume_work)
+    end
+
+    test "debug_summary lists the text options that are set, not their text" do
+      {:ok, default} = init([])
+      assert History.debug_summary(default).customized == []
+
+      {:ok, config} =
+        init(system_prompt: false, distiller_instructions: "Put group names in entity_refs.")
+
+      summary = History.debug_summary(config)
+      assert summary.customized == [:system_prompt, :distiller_instructions]
+      refute inspect(summary) =~ "entity_refs"
     end
 
     test "max_age_days: nil looks at every conversation", ctx do

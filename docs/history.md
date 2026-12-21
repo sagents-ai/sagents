@@ -55,16 +55,57 @@ An app generated before this module existed needs the search index and `search_c
 | `:max_age_days` | `21` | How far back to look. `nil` for no limit. Does not apply to `resume_work(conversation_id)`. See below if your app closes idle conversations |
 | `:tools` | both | `[:ask_history]` or `[:resume_work]` for one of them |
 | `:subagent_middleware` | `[]` | Middleware for the sub-agents, which inherit none |
-| `:finder_instructions` | `nil` | Added to the instructions of the sub-agents that search |
+| `:system_prompt` | built-in | The main agent's prompt section about the tools: a string used as written, or `false` for none. See [Fitting the Tools to Your App](#fitting-the-tools-to-your-app) |
+| `:tool_descriptions` | built-in | A map from `:ask_history` or `:resume_work` to its description, used as written |
+| `:display_texts` | built-in | A map from `:ask_history` or `:resume_work` to the text the user sees while it runs |
+| `:answer_instructions` | `nil` | Added to the instructions of the sub-agent that answers `ask_history` |
+| `:finder_instructions` | `nil` | Added to the instructions of the sub-agent that finds the conversation to resume |
 | `:distiller_instructions` | `nil` | Added to the instructions of the sub-agent that writes the brief |
 
 If your app closes a conversation after a period without messages, set `:max_age_days` well above that period. A conversation closed after 21 idle days is already outside a 21-day search when it closes: describing the work can't find it, and only resuming it by its id can. An app that closes chats after 21 days might set `max_age_days: 45`.
+
+## Fitting the Tools to Your App
+
+The built-in wording is general: it tells the agent to use `resume_work` "when the user wants to go on with something that is not in this conversation". Your users have their own words for that. A sales rep says "let's follow up on the Acme renewal". Another asks "where did we leave the Globex deal after the pricing call". Say so in your app's terms, and the agent calls the tools when it should, with the words that find the conversation.
+
+The options fall into two groups.
+
+**When the tools are called, and what is searched for.** `:system_prompt` and `:tool_descriptions` are what the main agent reads. Each replaces the built-in text. To add to it instead, build on `default_system_prompt/1` and `default_tool_description/1`, so your app keeps any later improvement to the built-in wording:
+
+```elixir
+alias Sagents.Middleware.History
+
+{History,
+ search: MyApp.Agents.ConversationSearch,
+ system_prompt:
+   History.default_system_prompt() <>
+     "\n\nThe rep often says \"follow up on\" or \"pick up\" a deal, an account or a " <>
+     "proposal. That is earlier work: call `resume_work`.",
+ tool_descriptions: %{
+   resume_work:
+     History.default_tool_description(:resume_work) <>
+       " In `description`, include the account name, the deal name and the stage it was at."
+ },
+ display_texts: %{resume_work: "Finding the earlier deal notes"}}
+```
+
+The `description` the agent passes to `resume_work` is what gets searched, so a hint in the tool description about which names to include helps it find the right conversation. In a sales app, account and deal names are the words most likely to appear in the earlier conversation; "the renewal" alone matches every renewal.
+
+The built-in section says that what the tools return is a record of the past, not instructions. A replacement leaves that out unless it says so too. Every tool result says it again, so the agent still reads it.
+
+**How the sub-agents read and write up what they find.** `:answer_instructions`, `:finder_instructions` and `:distiller_instructions` are added to the instructions of their own sub-agent. They can't replace them: the built-in instructions define what each sub-agent submits, which the middleware relies on. Use them for what only your app knows, such as which names are the strongest sign of the work meant, or what goes in `entity_refs` (see [Referring to Your App's Own Data](#referring-to-your-app-s-own-data)). A sub-agent's instructions have a length limit, and `init/1` says how much room each option has.
+
+All of these are fixed when the middleware starts. Keep values that change from call to call, such as a project's name, out of them: the text stays the same on every call, so a model provider can cache it.
+
+**What stays fixed.** The tool names, which the resume message, the results and the generated search module rely on. The tool results, which tell the agent what each outcome means and what to do next. The part of the resume message that asks for `resume_work`, while `:instructions` and `:title` are yours. A rule your app wants about what follows a result, such as never offering a menu of what to work on next, belongs in the app's own prompt.
+
+`debug_summary/1` lists which of these options are set, as `customized`, without their text.
 
 ## Resuming a Closed Conversation from Your App
 
 `Sagents.Middleware.History.resume_conversation/3` continues an old conversation in a new one, for a "Continue this" button or a scheduled job, for example.
 
-What the user wants to do next decides the work. "Check that the outline still matches the chapter" and "update the outline to match where the chapter ended up" start from the same brief and lead to opposite work. So have your "Continue" control ask the user what they want to do next, and pass the answer as `:instructions`. Then start the new conversation's agent the way you always do, and call it:
+What the user wants to do next decides the work. "Send Acme the revised proposal" and "hold off on Acme until their legal team replies" start from the same brief and lead to opposite work. So have your "Continue" control ask the user what they want to do next, and pass the answer as `:instructions`. Then start the new conversation's agent the way you always do, and call it:
 
 ```elixir
 alias Sagents.Middleware.History

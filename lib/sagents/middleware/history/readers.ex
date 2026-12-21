@@ -26,6 +26,9 @@ defmodule Sagents.Middleware.History.Readers do
   @finder_max_runs 15
   @reader_max_runs 15
 
+  # The longest instructions a sub-agent accepts (`Sagents.SubAgent.Config`).
+  @max_instructions 10_000
+
   # A long message is cut to its start and its end when a model reads it.
   @entry_head 1_500
   @entry_tail 500
@@ -51,15 +54,32 @@ defmodule Sagents.Middleware.History.Readers do
   """
   @spec build(keyword()) :: {:ok, map()} | {:error, term()}
   def build(opts) do
-    middleware = Keyword.fetch!(opts, :subagent_middleware)
+    with :ok <- check_room(opts) do
+      opts
+      |> configs()
+      |> build_configs()
+      |> case do
+        {:ok, subagents} ->
+          SubAgentMiddleware.init(
+            agent_id: Keyword.fetch!(opts, :agent_id),
+            model: Keyword.fetch!(opts, :model),
+            subagents: subagents
+          )
 
-    shared = %{middleware: middleware}
+        error ->
+          error
+      end
+    end
+  end
 
-    configs = [
+  defp configs(opts) do
+    shared = %{middleware: Keyword.fetch!(opts, :subagent_middleware)}
+
+    [
       Map.merge(shared, %{
         name: "history_answer",
         description: "Answers a question about past conversations",
-        instructions: with_extra(answer_instructions(), opts[:finder_instructions]),
+        instructions: with_extra(answer_instructions(), opts[:answer_instructions]),
         tools: [search_tool(), list_tool(), read_tool(), submit_answer_tool()],
         until_tool_success: "submit_answer",
         max_runs: @reader_max_runs
@@ -81,14 +101,30 @@ defmodule Sagents.Middleware.History.Readers do
         max_runs: @reader_max_runs
       })
     ]
+  end
 
-    with {:ok, subagents} <- build_configs(configs) do
-      SubAgentMiddleware.init(
-        agent_id: Keyword.fetch!(opts, :agent_id),
-        model: Keyword.fetch!(opts, :model),
-        subagents: subagents
-      )
-    end
+  # A sub-agent's instructions, the application's text included, have a length
+  # limit. Checking it here names the option and how much room it has, where the
+  # sub-agent's own validation would only reject the whole instructions.
+  defp check_room(opts) do
+    [
+      answer_instructions: answer_instructions(),
+      finder_instructions: finder_instructions(),
+      distiller_instructions: distiller_instructions()
+    ]
+    |> Enum.find_value(:ok, fn {key, built_in} ->
+      case opts[key] do
+        nil ->
+          nil
+
+        extra ->
+          room = @max_instructions - String.length(with_extra(built_in, ""))
+          length = String.length(extra)
+
+          if length > room,
+            do: {:error, "#{inspect(key)} is #{length} characters; at most #{room} fit"}
+      end
+    end)
   end
 
   defp build_configs(configs) do
