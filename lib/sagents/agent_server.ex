@@ -301,6 +301,7 @@ defmodule Sagents.AgentServer do
   alias LangChain.Chains.LLMChain
   alias LangChain.Message
   alias LangChain.Message.ContentPart
+  alias LangChain.Message.ToolResult
 
   @typedoc "Status of the agent server"
   @type status :: :idle | :running | :interrupted | :paused | :cancelled | :error
@@ -3517,12 +3518,13 @@ defmodule Sagents.AgentServer do
         broadcast_event(server_state, {:chain_error, error})
       end,
 
-      # Sub-agent HITL resolution callback
-      # Fired from Agent.resume_subagent_hitl after the sub-agent completes/fails,
-      # BEFORE the main agent continues execution. This ensures the UI updates
-      # the tool call status in real-time rather than waiting for the full LLM cycle.
-      on_subagent_resolved: fn interrupt_data, status ->
-        maybe_update_interrupt_tool_display(server_state, interrupt_data, status)
+      # Sagents-only callback. Fired by Agent.resume/4 when a sub-agent paused
+      # for approval finishes, before the agent continues its turn. The
+      # sub-agent's result is patched into the state, so no tool-completion
+      # callback above fires for its `task` call; this is the call's only
+      # completion report.
+      on_subagent_resolved: fn interrupt_data, status, tool_result ->
+        report_resolved_subagent(server_state, interrupt_data, status, tool_result)
       end
     }
   end
@@ -3588,7 +3590,9 @@ defmodule Sagents.AgentServer do
     # For interrupt types that resolve via State.replace_tool_result (not LLMChain
     # re-execution), fire the display update explicitly here. HITL tools get their
     # completion callbacks through LLMChain.execute_tool_calls_with_decisions, so
-    # they are NOT included here to avoid double-updating.
+    # they are NOT included here to avoid double-updating. A sub-agent's outcome
+    # is known only once it has run inside Agent.resume/4, which reports it
+    # through the on_subagent_resolved callback.
     maybe_resolve_interrupt_display_on_resume(server_state, resolved_interrupt_data)
 
     # Same callback assembly as execute_agent/2: pass only PubSub callbacks;
@@ -4343,35 +4347,6 @@ defmodule Sagents.AgentServer do
     })
   end
 
-  defp maybe_update_interrupt_tool_display(
-         server_state,
-         %{type: :subagent_hitl, tool_call_id: tool_call_id} = data,
-         :completed
-       ) do
-    broadcast_tool_event(server_state, :completed, %{
-      call_id: tool_call_id,
-      name: "task",
-      result: "Task completed",
-      display_text: Map.get(data, :display_text) || "Task completed"
-    })
-
-    maybe_resolve_tool_result(server_state, tool_call_id, "Task completed")
-  end
-
-  defp maybe_update_interrupt_tool_display(
-         server_state,
-         %{type: :subagent_hitl, tool_call_id: tool_call_id},
-         :failed
-       ) do
-    broadcast_tool_event(server_state, :failed, %{
-      call_id: tool_call_id,
-      name: "task",
-      error: "Task failed"
-    })
-
-    maybe_resolve_tool_result(server_state, tool_call_id, "Task failed")
-  end
-
   # --- AskUserQuestion ---
   defp maybe_update_interrupt_tool_display(
          server_state,
@@ -4429,6 +4404,41 @@ defmodule Sagents.AgentServer do
 
   # Not a recognized interrupt type -- no tool display update needed
   defp maybe_update_interrupt_tool_display(_server_state, _interrupt_data, _status), do: :ok
+
+  # A sub-agent paused for approval finished on resume. Its `task` call's card
+  # takes the outcome, and the persisted placeholder result ("requires human
+  # approval") is replaced with what the sub-agent returned or the error it
+  # failed with. The card keeps the call's label when the interrupt has one.
+  defp report_resolved_subagent(
+         server_state,
+         %{tool_call_id: tool_call_id} = interrupt,
+         status,
+         %ToolResult{} = result
+       ) do
+    content = tool_result_text(result.content)
+    name = result.name || "task"
+
+    tool_info =
+      case status do
+        :completed ->
+          %{
+            call_id: tool_call_id,
+            name: name,
+            result: content,
+            display_text: Map.get(interrupt, :display_text) || "Task completed"
+          }
+
+        :failed ->
+          %{call_id: tool_call_id, name: name, error: content}
+      end
+
+    broadcast_tool_event(server_state, status, tool_info)
+    maybe_resolve_tool_result(server_state, tool_call_id, content)
+  end
+
+  defp tool_result_text(content) when is_binary(content), do: content
+  defp tool_result_text(parts) when is_list(parts), do: ContentPart.parts_to_string(parts) || ""
+  defp tool_result_text(_content), do: ""
 
   # The name of the tool that asked the question, read from its interrupt
   # placeholder, so a question raised by a tool with a configured name reports
