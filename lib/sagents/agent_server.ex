@@ -3527,9 +3527,7 @@ defmodule Sagents.AgentServer do
   #
   # Every other field holds its struct default, so a helper the callbacks reach
   # that reads one gets `nil` or `[]` rather than an error. A callback that needs
-  # another field needs it added here. `state.messages` is empty, so
-  # `answered_tool_name/2` falls back to "ask_user" when reached from
-  # `on_subagent_resolved`.
+  # another field needs it added here.
   defp callback_server_state(%ServerState{agent: agent} = server_state) do
     display_middleware =
       Enum.filter(agent.middleware, fn %MiddlewareEntry{module: module} ->
