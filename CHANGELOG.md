@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.23.1
+
+Dependency update release. The library code is unchanged from v0.23.0.
+
+**No breaking changes.** No code changes are needed.
+
 ## v0.23.0
 
 Agents can now use a user's past conversations. The new `Sagents.Middleware.History` gives the main agent two tools: `ask_history`, which answers a question about past work, and `resume_work`, which finds earlier work and returns a short brief to continue from (goal, what is done, decisions, open items, a next step). Sub-agents do the searching and reading, each in its own context, so a long transcript never fills the main agent's context. An app can also offer a "Continue this conversation" button with `History.resume_conversation/3`. Searching goes through a new behaviour, `Sagents.ConversationSearch`, and `mix sagents.setup` now generates an implementation that uses PostgreSQL full-text search. See the new [Conversation History](https://github.com/sagents-ai/sagents/blob/main/docs/history.md) guide.
@@ -25,7 +31,7 @@ It is written to be handed to a coding agent. It applies the template changes to
   - Every read is checked against the agent's scope.
   - The current conversation is never searched.
   - Past tool calls are shown only as one line the app writes, and past tool results are never read, except an earlier `resume_work` brief.
-  
+
   https://github.com/sagents-ai/sagents/pull/267
 - When a search picks one conversation, the agent is told to name it to the user, and is given the others that came close (`picked_by`, `also_considered`). When the sub-agent that chooses gives up, the conversations the search found come back as candidates for the user to pick from. https://github.com/sagents-ai/sagents/pull/267
 - Resuming a conversation that itself continued another carries the earlier brief forward, and may read the conversation it continued, one step back. https://github.com/sagents-ai/sagents/pull/267
@@ -33,14 +39,14 @@ It is written to be handed to a coding agent. It applies the template changes to
   - `:system_prompt`, `:tool_descriptions` and `:display_texts` set what the main agent and the user see.
   - `History.default_system_prompt/1` and `History.default_tool_description/1` return the built-in text to build on.
   - `:answer_instructions`, `:finder_instructions` and `:distiller_instructions` add to each sub-agent's instructions.
-  
+
   https://github.com/sagents-ai/sagents/pull/267
 - `Sagents.ConversationSearch` behaviour: `search/3`, `list_recent/2`, `read_conversation/3`, and an optional `describe_tool_call/2` that writes the one-line description of a past tool call. https://github.com/sagents-ai/sagents/pull/267
 - Generated code:
   - `mix sagents.setup` generates a `ConversationSearch` module.
   - The conversations context gains `search_conversations/3`, a ranked full-text search grouped by conversation, and its index.
   - A match only in the title ranks below any match in the text.
-  
+
   https://github.com/sagents-ai/sagents/pull/267
 - Generated conversations context, existing functions: `list_conversations/2` takes `:since` and `:searchable`, `get_conversation/3` takes `:searchable`, and `load_display_messages_page/3` takes `from: :start`. https://github.com/sagents-ai/sagents/pull/267
 - `docs/history.md` guide, and History in the README's middleware table. https://github.com/sagents-ai/sagents/pull/267
