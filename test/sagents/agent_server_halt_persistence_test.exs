@@ -46,12 +46,12 @@ defmodule Sagents.AgentServerHaltPersistenceTest do
       agent_id = TestingHelpers.generate_test_agent_id()
       conversation_id = "conv-halt-1"
 
-      halt_text = "Subdivide the outline before drafting — add H2/H3 headers."
+      halt_text = "Split the report into sections before review — add H2/H3 headers."
 
       halt = %{
         type: :halt,
         message: halt_text,
-        source_tool: "scout_outline",
+        source_tool: "check_report",
         tool_call_id: "call_42"
       }
 
@@ -65,7 +65,7 @@ defmodule Sagents.AgentServerHaltPersistenceTest do
           display_message_persistence: Forwarder
         )
 
-      :ok = AgentServer.add_message(agent_id, Message.new_user!("scout the outline"))
+      :ok = AgentServer.add_message(agent_id, Message.new_user!("check the report"))
 
       # The Forwarder receives the synthetic-message save with the halt's text.
       assert_receive {:saved_synthetic_message, _scope, attrs, context}, 500
@@ -250,12 +250,12 @@ defmodule Sagents.AgentServerHaltPersistenceTest do
     test "synthetic assistant message remains in transcript after cancel_pending_interrupts" do
       agent_id = TestingHelpers.generate_test_agent_id()
 
-      halt_text = "Use H3 headers to split this scene."
+      halt_text = "Use H3 headers to split this section."
 
       halt = %{
         type: :halt,
         message: halt_text,
-        source_tool: "scout_outline",
+        source_tool: "check_report",
         tool_call_id: "call_persist_1"
       }
 

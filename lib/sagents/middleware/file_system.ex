@@ -644,7 +644,7 @@ defmodule Sagents.Middleware.FileSystem do
     files, call `list_files` first to discover paths, then call `find_in_file`
     for each path you want to search.
 
-    Wildcards and glob patterns (e.g. `/chapters/*`) are NOT supported in
+    Wildcards and glob patterns (e.g. `/reports/*`) are NOT supported in
     `file_path` — provide an exact path. Use `list_files` with a pattern to
     enumerate matching files first.
 
@@ -1067,7 +1067,7 @@ defmodule Sagents.Middleware.FileSystem do
   defp filter_entries_by_pattern(entries, pattern) do
     # Convert wildcard pattern to regex
     # "*summary*" -> ~r/.*summary.*/
-    # "Chapter 1/*" -> ~r/Chapter 1\/.*/
+    # "Reports 2026/*" -> ~r/Reports 2026\/.*/
     # "*.md" -> ~r/.*\.md/
     regex_pattern =
       pattern

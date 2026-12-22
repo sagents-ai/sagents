@@ -55,8 +55,8 @@ defmodule Sagents.Middleware.Haltable do
             {:interrupt, "Workflow halted: \#{reason}",
              %{
                type: :halt,
-               source_tool: "scout_outline",
-               message: "Author-facing explanation of what to fix."
+               source_tool: "check_report",
+               message: "User-facing explanation of what to fix."
              }}
         end
       end

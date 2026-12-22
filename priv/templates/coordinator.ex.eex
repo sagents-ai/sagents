@@ -125,7 +125,7 @@ defmodule <%= module %> do
   Answer a pending interrupt, waking the agent first if it has gone to sleep.
 
   Use this everywhere you would otherwise call `Sagents.AgentServer.resume/2`
-  directly. Interrupts are durable, so an agent that napped while the author
+  directly. Interrupts are durable, so an agent that napped while the user
   was composing an answer is only a reason to start a process to take it, not
   a reason to lose the answer.
 

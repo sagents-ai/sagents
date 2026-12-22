@@ -4,7 +4,7 @@ defmodule Sagents.SubAgentHaltPropagationTest do
   halt.
 
   `Sagents.Middleware.Haltable` defines a halt as terminal: the framework does
-  not invoke the LLM again, the author-facing `:message` is surfaced, and the
+  not invoke the LLM again, the user-facing `:message` is surfaced, and the
   interrupt survives cold start so a UI can re-render it. Halt was originally
   designed for a tool called directly by a top-level agent; these tests cover
   the sub-agent case.
@@ -43,7 +43,7 @@ defmodule Sagents.SubAgentHaltPropagationTest do
     :ok
   end
 
-  @halt_message "The outline is missing required sections. Fix and retry."
+  @halt_message "The report is missing required sections. Fix and retry."
 
   defp test_model do
     ChatAnthropic.new!(%{model: "claude-sonnet-4-6", api_key: "test_key"})
@@ -91,8 +91,8 @@ defmodule Sagents.SubAgentHaltPropagationTest do
   defp subagent_config(tool) do
     SubAgent.Config.new!(%{
       name: "scout",
-      description: "Scouts an outline",
-      system_prompt: "You scout outlines.",
+      description: "Checks a report",
+      system_prompt: "You check reports.",
       tools: [tool]
     })
   end
@@ -117,7 +117,7 @@ defmodule Sagents.SubAgentHaltPropagationTest do
                  ToolCall.new!(%{
                    call_id: "parent_tc_1",
                    name: "task",
-                   arguments: %{"instructions" => "Scout the outline", "task_name" => "scout"}
+                   arguments: %{"instructions" => "Check the report", "task_name" => "scout"}
                  })
                ]
              })
@@ -144,13 +144,13 @@ defmodule Sagents.SubAgentHaltPropagationTest do
   defp run_until_interrupt(tool) do
     agent = make_parent_agent([subagent_config(tool)])
     call_count = stub_llm(tool.name)
-    initial_state = State.new!(%{messages: [Message.new_user!("Scout the outline")]})
+    initial_state = State.new!(%{messages: [Message.new_user!("Check the report")]})
 
     {Agent.execute(agent, initial_state), call_count}
   end
 
   describe "a :halt raised inside a sub-agent" do
-    test "reaches the parent as a :halt, preserving the author-facing message" do
+    test "reaches the parent as a :halt, preserving the user-facing message" do
       {result, _count} = run_until_interrupt(halting_tool())
 
       assert {:interrupt, _state, interrupt_data} = result
@@ -209,7 +209,7 @@ defmodule Sagents.SubAgentHaltPropagationTest do
     test "stops the sub-agent process, since there is nothing to resume" do
       agent = make_parent_agent([subagent_config(halting_tool())])
       stub_llm("gate_check")
-      initial_state = State.new!(%{messages: [Message.new_user!("Scout the outline")]})
+      initial_state = State.new!(%{messages: [Message.new_user!("Check the report")]})
 
       assert {:interrupt, _state, _data} = Agent.execute(agent, initial_state)
 

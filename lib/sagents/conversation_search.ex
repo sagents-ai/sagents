@@ -49,7 +49,7 @@ defmodule Sagents.ConversationSearch do
   error.
 
   A model sees a tool call only as one line. `c:describe_tool_call/2` writes it,
-  such as "Changed /Outlines/Chapter 12". Without it, or when it returns `nil`,
+  such as "Changed /Quotes/Acme renewal". Without it, or when it returns `nil`,
   the line is the entry's `display_text`, or else the tool's name. The
   arguments never reach a model.
 
@@ -213,7 +213,7 @@ defmodule Sagents.ConversationSearch do
   Describes a tool call in one line, for a model reading the conversation.
 
   Return a short line about what was done and to what, such as "Read
-  /Characters/Mara". Return `nil` to use the tool's `display_text`. Leave out
+  /Accounts/Acme". Return `nil` to use the tool's `display_text`. Leave out
   anything a model should not see: the line is all of the call that it gets.
   """
   @callback describe_tool_call(tool_name :: String.t(), arguments :: map()) ::

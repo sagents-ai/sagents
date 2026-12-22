@@ -187,10 +187,10 @@ defmodule Sagents.FileSystem.FileEntryTest do
 
   describe "to_llm_map/1" do
     test "returns expected fields" do
-      {:ok, entry} = FileEntry.new_file("/Characters/Hero", "data")
+      {:ok, entry} = FileEntry.new_file("/Accounts/Acme", "data")
       result = FileEntry.to_llm_map(entry)
 
-      assert result.path == "/Characters/Hero"
+      assert result.path == "/Accounts/Acme"
       assert result.mime_type == "text/markdown"
       assert is_integer(result.size)
     end
