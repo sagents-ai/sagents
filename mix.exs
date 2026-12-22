@@ -2,7 +2,7 @@ defmodule Sagents.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/sagents-ai/sagents"
-  @version "0.23.0"
+  @version "0.23.1"
 
   def project do
     [
@@ -66,7 +66,7 @@ defmodule Sagents.MixProject do
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
 
       # Test dependencies
-      {:mimic, "~> 1.8", only: :test},
+      {:mimic, "~> 2.5", only: :test},
       # `langchain` carries req_llm as an optional dependency, so it is absent
       # unless something asks for it. Tests that drive an agent through
       # `LangChain.ChatModels.ChatReqLLM` need it present.
