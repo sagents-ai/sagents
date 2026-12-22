@@ -82,6 +82,11 @@ defmodule Sagents.AgentServerUserRequestTest do
 
   # ── Helpers ──────────────────────────────────────────────────────
 
+  # Stubbed runs that report when they start and block until the test sends
+  # `{:finish, fun}`. The gate has no timeout, so a slow runner cannot end a
+  # run with a result the test did not choose. It opens without a release only
+  # when the test process exits, so a failed test does not leave the server
+  # waiting on it.
   defp expect_gated_run(count) do
     test_pid = self()
 
@@ -89,10 +94,11 @@ defmodule Sagents.AgentServerUserRequestTest do
     |> expect(:execute, count, fn _agent, state, opts ->
       send(test_pid, {:run_started, state, opts})
 
+      test_ref = Process.monitor(test_pid)
+
       receive do
         {:finish, finisher} -> finisher.(state, opts)
-      after
-        5_000 -> {:ok, state}
+        {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
       end
     end)
   end

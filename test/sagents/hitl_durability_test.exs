@@ -42,10 +42,11 @@ defmodule Sagents.HitlDurabilityTest do
       function: fn _args, _context ->
         send(test_pid, {:tool_started, self()})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           :finish -> {:ok, "command finished"}
-        after
-          5_000 -> {:ok, "command finished late"}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, "command abandoned"}
         end
       end
     })

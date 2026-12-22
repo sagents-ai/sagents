@@ -444,10 +444,11 @@ defmodule Sagents.ForkTest do
       expect(Agent, :execute, fn _agent, state, _opts ->
         send(test_pid, {:run_started, self()})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           :finish -> {:ok, state}
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 
@@ -506,10 +507,11 @@ defmodule Sagents.ForkTest do
       expect(Agent, :execute, fn _agent, state, _opts ->
         send(test_pid, {:run_started, self()})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           :finish -> {:ok, state}
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 
