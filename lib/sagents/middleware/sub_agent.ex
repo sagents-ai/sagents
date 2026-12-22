@@ -239,7 +239,7 @@ defmodule Sagents.Middleware.SubAgent do
   apply: the loop terminates without another LLM call,
   `Sagents.Middleware.Haltable` claims the interrupt for cold-start restore,
   and `Sagents.AgentUtils.interrupt_session_changes/1` surfaces the halt's
-  author-facing `:message`.
+  user-facing `:message`.
 
   The propagated halt keeps the emitting tool's `:source_tool` and gains a
   `:source_task` naming the sub-agent that ran it. It deliberately carries no
@@ -1353,7 +1353,7 @@ defmodule Sagents.Middleware.SubAgent do
   # wrapping it in `:subagent_hitl`, so the parent's existing halt machinery
   # applies: the loop stops without another LLM call, `Middleware.Haltable`
   # claims it for cold-start restore, and `AgentUtils.interrupt_session_changes/1`
-  # surfaces the author-facing `:message` instead of an empty approval prompt.
+  # surfaces the user-facing `:message` instead of an empty approval prompt.
   #
   # The sub-agent process is stopped, unlike the HITL pause above: there is no
   # resume leg to keep it alive for. Dropping the sub-agent's `:tool_call_id` is

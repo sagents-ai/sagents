@@ -89,7 +89,7 @@ defmodule Sagents.StreamingSessionTest do
         tool_calls: [%ToolCall{call_id: "abc", name: "read_file"}]
       }
 
-      tool_info = %{call_id: "abc", name: "read_file", display_text: "Reading outline.md"}
+      tool_info = %{call_id: "abc", name: "read_file", display_text: "Reading notes.md"}
 
       assert %{streaming_delta: %MessageDelta{tool_calls: [tc]}} =
                StreamingSession.handle_tool_execution_update(
@@ -99,7 +99,7 @@ defmodule Sagents.StreamingSessionTest do
                )
 
       assert tc.metadata["execution_status"] == "executing"
-      assert tc.display_text == "Reading outline.md"
+      assert tc.display_text == "Reading notes.md"
     end
 
     test "refines display_text on :executing without clobbering an existing value when new is nil" do

@@ -57,7 +57,7 @@ defmodule <%= module %> do
     end
   end
 
-  # Describes a tool call in one line, such as "Changed /Outlines/Chapter 12",
+  # Describes a tool call in one line, such as "Changed /Quotes/Acme renewal",
   # for a model reading the conversation. The line is all of the call that the
   # model sees. Returning nil uses the tool's display text, such as "Reading a
   # file", which says what was done but not to what.

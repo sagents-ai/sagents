@@ -1025,7 +1025,7 @@ defmodule Sagents.Middleware.FileSystemTest do
       {:ok, config} = FileSystem.init(agent_id: agent_id)
       search_tool = config |> FileSystem.tools() |> get_find_in_file_tool()
 
-      args = %{"pattern" => "TODO", "file_path" => "/chapters/*"}
+      args = %{"pattern" => "TODO", "file_path" => "/reports/*"}
       {:error, error_msg} = search_tool.function.(args, %{})
 
       assert error_msg =~ "Wildcards and globs are not supported"

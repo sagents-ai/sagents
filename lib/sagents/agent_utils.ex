@@ -421,7 +421,7 @@ defmodule Sagents.AgentUtils do
   `agent_status` describes **what the conversation is waiting on**.
   `agent_alive?` describes **whether a producer process is backing this
   session right now**. They are independent facts, and conflating them is
-  what loses an open question when the agent naps: the author still owes an
+  what loses an open question when the agent naps: the user still owes an
   answer, so the conversation is still `:interrupted`, even though nothing
   is running.
 
@@ -477,7 +477,7 @@ defmodule Sagents.AgentUtils do
   def shutdown_session_changes(state, shutdown_data)
       when is_map(state) and is_map(shutdown_data) do
     if pending_interrupt?(state) and Map.get(shutdown_data, :interrupt_restorable) == true do
-      # Dormant, but the conversation is still waiting on the author.
+      # Dormant, but the conversation is still waiting on the user.
       %{agent_alive?: false, loading: false, streaming_delta: nil}
     else
       Map.merge(cleared_interrupt_changes(), %{

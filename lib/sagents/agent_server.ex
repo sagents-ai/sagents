@@ -1342,7 +1342,7 @@ defmodule Sagents.AgentServer do
   entry's attribution from `message.role`, a message that is `:user` to the
   model can be `:assistant` in the transcript. That is the shape a
   tool-initiated injection needs: nobody typed it, so attributing it to the
-  author would put words in their mouth.
+  user would put words in their mouth.
 
   ## Examples
 
@@ -1350,7 +1350,7 @@ defmodule Sagents.AgentServer do
       :ok = AgentServer.add_message("my-agent-1", Message.new_user!("What's next?"))
       :ok = AgentServer.execute("my-agent-1")
 
-      # The author typed a shorthand; the model receives the expansion.
+      # The user typed a shorthand; the model receives the expansion.
       :ok = AgentServer.add_message("my-agent-1", Message.new_user!(expanded),
               display: Message.new_user!("/changelog for the latest release"))
 

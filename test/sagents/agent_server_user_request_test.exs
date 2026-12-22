@@ -415,7 +415,7 @@ defmodule Sagents.AgentServerUserRequestTest do
         AgentServer.save_synthetic_message_from(agent_id, %{
           message_type: :assistant,
           content_type: :command_chip,
-          content: %{command: "outline"}
+          content: %{command: "summary"}
         })
 
       assert_receive {:saved_synthetic, _attrs, %{user_request_seq: 1}}, 1_000
@@ -552,11 +552,11 @@ defmodule Sagents.AgentServerUserRequestTest do
       expect_gated_run(2)
       start_server(agent)
 
-      :ok = AgentServer.add_message(agent_id, Message.new_user!("/outline"))
+      :ok = AgentServer.add_message(agent_id, Message.new_user!("/summary"))
       assert_receive {:run_started, _state, _opts}, 1_000
 
       send_finish(agent_id, fn state, opts ->
-        state = produce(state, opts, Message.new_assistant!("Running /outline"))
+        state = produce(state, opts, Message.new_assistant!("Running /summary"))
 
         :ok =
           AgentServer.queue_message_from_tool(agent_id, Message.new_user!("PLAYBOOK"),
@@ -570,7 +570,7 @@ defmodule Sagents.AgentServerUserRequestTest do
       refute_received {:completed_user_request, _, _}
 
       send_finish(agent_id, fn state, opts ->
-        {:ok, produce(state, opts, Message.new_assistant!("Here is the outline"))}
+        {:ok, produce(state, opts, Message.new_assistant!("Here is the summary"))}
       end)
 
       events = events_until(&idle?/1)
@@ -578,7 +578,7 @@ defmodule Sagents.AgentServerUserRequestTest do
       assert [{:user_request_completed, %{seq: 1, final_rows: [row]}}] =
                Enum.filter(events, &completed?/1)
 
-      assert text_of(row.message) == "Here is the outline"
+      assert text_of(row.message) == "Here is the summary"
       assert_received {:completed_user_request, %{seq: 1}, _context}
       refute_received {:completed_user_request, _, _}
     end

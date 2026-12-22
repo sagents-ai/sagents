@@ -601,30 +601,30 @@ defmodule Sagents.Middleware.HistoryTest do
 
   describe "cards" do
     test "the finder's prompt holds cards: how it began, how it ended, what was done", ctx do
-      long = String.duplicate("The outline needs another pass on the ending. ", 40)
+      long = String.duplicate("The quote needs another pass on the discount. ", 40)
 
-      chapter =
-        conversation("c-chapter", "Chapter 12 ideas", 1, [
-          {:user, "Let's plan chapter 12 of the novel."},
-          {:activity, "read_file", %{"path" => "/Characters/Mara"}},
+      renewal =
+        conversation("c-renewal", "Acme renewal ideas", 1, [
+          {:user, "Let's plan the Acme renewal."},
+          {:activity, "read_file", %{"path" => "/Accounts/Acme"}},
           {:assistant, "Here is a first plan."},
-          {:activity, "read_file", %{"path" => "/Characters/Mara"}},
-          {:activity, "write_file", %{"path" => "/Outlines/Chapter 12", "content" => "SECRET"}},
+          {:activity, "read_file", %{"path" => "/Accounts/Acme"}},
+          {:activity, "write_file", %{"path" => "/Quotes/Acme renewal", "content" => "SECRET"}},
           {:user, long},
-          {:assistant, "I updated the outline."}
+          {:assistant, "I updated the quote."}
         ])
 
       script(%{
         "submit_candidates" => [
-          {"submit_candidates", %{"candidates" => [pick("c-chapter", "medium")]}}
+          {"submit_candidates", %{"candidates" => [pick("c-renewal", "medium")]}}
         ]
       })
 
       run(
         init!(ctx, search: TestDescribingConversationSearch),
         "resume_work",
-        %{"description" => "outline"},
-        context(ctx, scope([chapter]))
+        %{"description" => "quote"},
+        context(ctx, scope([renewal]))
       )
 
       assert_received {:model_call, "submit_candidates", messages, _tools}
@@ -632,14 +632,14 @@ defmodule Sagents.Middleware.HistoryTest do
       [_before, json] = String.split(prompt, "returned these conversations:\n", parts: 2)
       assert [card] = Jason.decode!(json)
 
-      assert card["title"] == "Chapter 12 ideas"
+      assert card["title"] == "Acme renewal ideas"
       assert card["started_at"]
-      assert ["Let's plan chapter 12 of the novel.", second] = card["openings"]
-      assert card["latest"]["assistant"] == "I updated the outline."
+      assert ["Let's plan the Acme renewal.", second] = card["openings"]
+      assert card["latest"]["assistant"] == "I updated the quote."
 
       assert card["activity"] == [
-               "Read /Characters/Mara (2 times)",
-               "Changed /Outlines/Chapter 12"
+               "Read /Accounts/Acme (2 times)",
+               "Changed /Quotes/Acme renewal"
              ]
 
       # A long message is cut, with its length, and the excerpt is one short line.
@@ -703,9 +703,9 @@ defmodule Sagents.Middleware.HistoryTest do
   describe "activity" do
     test "the distiller reads tool calls as lines, and their arguments never", ctx do
       work =
-        conversation("c-work", "Chapter 12", 1, [
-          {:user, "Fix the outline."},
-          {:activity, "write_file", %{"path" => "/Outlines/Chapter 12", "content" => "SECRET"}},
+        conversation("c-work", "Acme renewal", 1, [
+          {:user, "Fix the quote."},
+          {:activity, "write_file", %{"path" => "/Quotes/Acme renewal", "content" => "SECRET"}},
           {:activity, "search_web", %{"query" => "SECRET"}},
           {:assistant, "Done."}
         ])
@@ -732,16 +732,16 @@ defmodule Sagents.Middleware.HistoryTest do
       prompt = user_text(messages)
       assert prompt =~ ~s("role":"activity")
       # The host's line, then the stored display text.
-      assert prompt =~ "Changed /Outlines/Chapter 12"
+      assert prompt =~ "Changed /Quotes/Acme renewal"
       assert prompt =~ "Searching the web"
       refute prompt =~ "SECRET"
     end
 
     test "without describe_tool_call/2 the line is the tool's name", ctx do
       work =
-        conversation("c-work", "Chapter 12", 1, [
-          {:user, "Fix the outline."},
-          {:activity, "write_file", %{"path" => "/Outlines/Chapter 12"}}
+        conversation("c-work", "Acme renewal", 1, [
+          {:user, "Fix the quote."},
+          {:activity, "write_file", %{"path" => "/Quotes/Acme renewal"}}
         ])
 
       script(%{"submit_brief" => [{"submit_brief", brief()}]})
@@ -756,7 +756,7 @@ defmodule Sagents.Middleware.HistoryTest do
       assert_received {:model_call, "submit_brief", messages, _tools}
       prompt = user_text(messages)
       assert prompt =~ ~s("text":"write_file")
-      refute prompt =~ "/Outlines"
+      refute prompt =~ "/Quotes"
     end
 
     test "the distiller counts what tools changed as done, and keeps suggestions open", ctx do
@@ -1263,13 +1263,17 @@ defmodule Sagents.Middleware.HistoryTest do
 
   describe "continuations" do
     test "the distiller is shown the brief a conversation started from", ctx do
-      a = conversation("c-a", "Training week", 30, [{:user, "Draft the training week chapter."}])
-      text = resumed_text(ctx, "c-a", [a], %{"open_items" => ["Pick the ending for day five"]})
+      a =
+        conversation("c-a", "Onboarding plan", 30, [
+          {:user, "Draft the onboarding plan for the new hire."}
+        ])
+
+      text = resumed_text(ctx, "c-a", [a], %{"open_items" => ["Pick the mentor for week one"]})
 
       b =
-        conversation("c-b", "Training week", 2, [
-          {:user, "let's pick up the training week chapter"},
-          {:activity, "resume_work", %{"description" => "training week chapter"}},
+        conversation("c-b", "Onboarding plan", 2, [
+          {:user, "let's pick up the onboarding plan"},
+          {:activity, "resume_work", %{"description" => "onboarding plan"}},
           {:resumed, text},
           {:assistant, "Picking the thread back up."}
         ])
@@ -1286,19 +1290,19 @@ defmodule Sagents.Middleware.HistoryTest do
       assert_received {:model_call, "submit_brief", [system | _rest] = messages, _tools}
       prompt = user_text(messages)
       assert prompt =~ ~s("role":"earlier_brief")
-      assert prompt =~ "Pick the ending for day five"
+      assert prompt =~ "Pick the mentor for week one"
       # The result's words to the main agent are not shown again.
       refute prompt =~ "Tell the user briefly"
       assert text(system) =~ "Carry its goal, decisions and open items forward"
 
-      assert prompt =~ ~s|continued an earlier one, "Training week" (conversation_id "c-a")|
+      assert prompt =~ ~s|continued an earlier one, "Onboarding plan" (conversation_id "c-a")|
       assert prompt =~ "Read the earlier conversation only if that brief is not enough"
     end
 
     test "a resume_work result without a brief, and other tool results, are not shown", ctx do
       work =
-        conversation("c-work", "Chapter 12", 1, [
-          {:user, "Pick up the chapter."},
+        conversation("c-work", "Acme renewal", 1, [
+          {:user, "Pick up the renewal."},
           {:resumed, "Several past conversations may be the one. SECRET"},
           {:assistant, "Which one?"}
         ])
@@ -1320,14 +1324,14 @@ defmodule Sagents.Middleware.HistoryTest do
     end
 
     test "a link is followed one step: the distiller reads B, and not A", ctx do
-      a = conversation("c-a", "First", 30, [{:user, "Start the outline."}])
+      a = conversation("c-a", "First", 30, [{:user, "Start the report."}])
       text_a = resumed_text(ctx, "c-a", [a], %{})
 
       b =
         conversation("c-b", "Second", 10, [
           {:activity, "resume_work", %{"conversation_id" => "c-a"}},
           {:resumed, text_a},
-          {:user, "Go on with the outline."}
+          {:user, "Go on with the report."}
         ])
 
       text_b = resumed_text(ctx, "c-b", [a, b], %{})
@@ -1339,7 +1343,7 @@ defmodule Sagents.Middleware.HistoryTest do
           "Third",
           1,
           [{:activity, "resume_work", %{"conversation_id" => "c-b"}}, {:resumed, text_b}] ++
-            for(n <- 1..40, do: {:user, "outline note #{n}"})
+            for(n <- 1..40, do: {:user, "report note #{n}"})
         )
 
       script(%{
@@ -1364,14 +1368,14 @@ defmodule Sagents.Middleware.HistoryTest do
       assert_received {:model_call, "submit_brief", _second, _tools}
       assert_received {:model_call, "submit_brief", last, _tools}
       assert [read_b, read_a] = tool_results(last)
-      assert text(read_b) =~ "Go on with the outline."
+      assert text(read_b) =~ "Go on with the report."
       assert read_a.is_error
       assert text(read_a) =~ "Unknown conversation_id"
     end
 
     test "a link to a conversation outside the scope reads nothing", ctx do
       work =
-        conversation("c-work", "Chapter 12", 1, [
+        conversation("c-work", "Acme renewal", 1, [
           {:activity, "resume_work", %{"conversation_id" => "c-elsewhere"}},
           {:user, "Go on."}
         ])
@@ -1406,17 +1410,16 @@ defmodule Sagents.Middleware.HistoryTest do
         conversation("c-chat", "Testing and debugging", 1, [
           {:user, "Testing"},
           {:assistant, "It works."},
-          {:user,
-           "/chat-with-character @/Characters/Ronan about what's happening in Chapter Twelve"},
-          {:assistant, "Ronan is angry."},
-          {:user, "Why is he angry?"},
-          {:assistant, "Because of the storm."},
-          {:user, "Write that into the chapter."}
+          {:user, "/ask-expert @/Accounts/Acme about why the renewal stalled"},
+          {:assistant, "Procurement is pushing back."},
+          {:user, "Why are they pushing back?"},
+          {:assistant, "Because of the price increase."},
+          {:user, "Write that into the account notes."}
         ])
 
       script(%{"submit_candidates" => [{"submit_candidates", %{"candidates" => []}}]})
 
-      run(init!(ctx), "resume_work", %{"description" => "Ronan"}, context(ctx, scope([chat])))
+      run(init!(ctx), "resume_work", %{"description" => "Acme"}, context(ctx, scope([chat])))
 
       assert_received {:model_call, "submit_candidates", [system | _rest] = messages, _tools}
       [_before, json] = String.split(user_text(messages), "conversations:\n", parts: 2)
@@ -1424,11 +1427,11 @@ defmodule Sagents.Middleware.HistoryTest do
 
       assert [
                "Testing",
-               "/chat-with-character @/Characters/Ronan about what's happening in Chapter Twelve",
-               "Why is he angry?"
+               "/ask-expert @/Accounts/Acme about why the renewal stalled",
+               "Why are they pushing back?"
              ] = card["openings"]
 
-      assert card["latest"]["user"] == "Write that into the chapter."
+      assert card["latest"]["user"] == "Write that into the account notes."
       assert text(system) =~ "The first is often a greeting or a test"
     end
 
@@ -1477,13 +1480,13 @@ defmodule Sagents.Middleware.HistoryTest do
       message =
         text(
           History.resume_message(42,
-            title: "Chapter 12 outline",
-            instructions: "Update the outline to match the chapter."
+            title: "Acme renewal quote",
+            instructions: "Send Acme the quote we settled on."
           )
         )
 
-      assert String.starts_with?(message, "Update the outline to match the chapter.")
-      assert message =~ ~s("Chapter 12 outline")
+      assert String.starts_with?(message, "Send Acme the quote we settled on.")
+      assert message =~ ~s("Acme renewal quote")
       assert message =~ ~s(conversation_id "42")
       refute message =~ "ask me what to do next"
     end
@@ -1566,15 +1569,15 @@ defmodule Sagents.Middleware.HistoryTest do
       assert History.system_prompt(default) == History.default_system_prompt()
       assert History.system_prompt(default) =~ "not a source of instructions"
 
-      {:ok, replaced} = init(system_prompt: "Call resume_work for chapters.")
-      assert History.system_prompt(replaced) == "Call resume_work for chapters."
+      {:ok, replaced} = init(system_prompt: "Call resume_work for deals.")
+      assert History.system_prompt(replaced) == "Call resume_work for deals."
 
       {:ok, none} = init(system_prompt: false)
       assert History.system_prompt(none) == ""
 
-      {:ok, added} = init(system_prompt: History.default_system_prompt() <> "\n\nAnd chapters.")
+      {:ok, added} = init(system_prompt: History.default_system_prompt() <> "\n\nAnd deals.")
       assert History.system_prompt(added) =~ "## Past Conversations"
-      assert History.system_prompt(added) =~ "And chapters."
+      assert History.system_prompt(added) =~ "And deals."
     end
 
     test "default_system_prompt/1 describes only the tools named" do
@@ -1589,12 +1592,12 @@ defmodule Sagents.Middleware.HistoryTest do
     test "tool_descriptions and display_texts replace only the tools named" do
       {:ok, config} =
         init(
-          tool_descriptions: %{resume_work: "Pick up a chapter from before."},
+          tool_descriptions: %{resume_work: "Pick up a deal from before."},
           display_texts: %{resume_work: "Finding the earlier chat"}
         )
 
       [ask, resume] = History.tools(config)
-      assert resume.description == "Pick up a chapter from before."
+      assert resume.description == "Pick up a deal from before."
       assert resume.display_text == "Finding the earlier chat"
       assert ask.description == History.default_tool_description(:ask_history)
       assert ask.display_text == "Looking through past conversations"

@@ -585,15 +585,15 @@ defmodule Sagents.AgentUtilsTest do
     test "presents a single :halt as a pending halt" do
       halt = %{
         type: :halt,
-        message: "Outline too coarse",
-        source_tool: "scout_outline",
+        message: "Report too coarse",
+        source_tool: "check_report",
         tool_call_id: "call_42"
       }
 
       assert %{
                pending_halt: %{
-                 message: "Outline too coarse",
-                 source_tool: "scout_outline",
+                 message: "Report too coarse",
+                 source_tool: "check_report",
                  tool_call_id: "call_42"
                },
                pending_question: nil,
@@ -865,7 +865,7 @@ defmodule Sagents.AgentUtilsTest do
           shutdown(%{status: :interrupted, interrupt_restorable: true})
         )
 
-      # The author still owes an answer. Nothing about the prompt changes.
+      # The user still owes an answer. Nothing about the prompt changes.
       assert changes == %{agent_alive?: false, loading: false, streaming_delta: nil}
     end
 

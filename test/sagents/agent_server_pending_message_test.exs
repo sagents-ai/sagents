@@ -774,13 +774,13 @@ defmodule Sagents.AgentServerPendingMessageTest do
 
       :ok =
         AgentServer.queue_message_from_tool(agent_id, Message.new_user!("THE FULL PLAYBOOK"),
-          display: Message.new_user!("/outline-scene")
+          display: Message.new_user!("/summarize-thread")
         )
 
       # Immediately, not a turn later. A user who typed while the agent was busy
       # sees their words right away.
       assert_receive {:saved_display, saved}, 1_000
-      assert text_of(saved) == "/outline-scene"
+      assert text_of(saved) == "/summarize-thread"
 
       send_finish(agent_id, fn s -> {:ok, s} end)
       assert_receive {:run_started, state2}, 2_000
@@ -790,7 +790,7 @@ defmodule Sagents.AgentServerPendingMessageTest do
       send_finish(agent_id, fn s -> {:ok, s} end)
     end
 
-    test "case B: the halves may differ in ROLE, so tool-injected text is not attributed to the author" do
+    test "case B: the halves may differ in ROLE, so tool-injected text is not attributed to the user" do
       set_test_pid(PdPersistence)
       agent = create_test_agent()
       agent_id = agent.agent_id
@@ -808,7 +808,7 @@ defmodule Sagents.AgentServerPendingMessageTest do
 
       :ok =
         AgentServer.queue_message_from_tool(agent_id, Message.new_user!("PLAYBOOK"),
-          display: Message.new_assistant!(%{content: "It looks like /outline-scene matches."})
+          display: Message.new_assistant!(%{content: "It looks like /summarize-thread matches."})
         )
 
       # save_message/3 derives transcript attribution from message.role, so the
@@ -820,7 +820,7 @@ defmodule Sagents.AgentServerPendingMessageTest do
       assert_receive {:run_started, state2}, 2_000
 
       # ...while the model receives a USER turn. Nobody typed the playbook; a
-      # :user-attributed transcript entry would put words in the author's mouth.
+      # :user-attributed transcript entry would put words in the user's mouth.
       #
       # This assertion is what stops a future "simplification" from collapsing
       # the two halves back into a single message.
@@ -954,7 +954,7 @@ defmodule Sagents.AgentServerPendingMessageTest do
         AgentServer.save_synthetic_message_from(agent_id, %{
           message_type: :assistant,
           content_type: :command_chip,
-          content: %{command: "outline-scene"}
+          content: %{command: "summarize-thread"}
         })
 
       :ok =

@@ -70,7 +70,7 @@ defmodule Sagents.Middleware.History do
       # ... start the new conversation's agent the way the application always does ...
       History.resume_conversation(agent_id, old.id,
         title: old.title,
-        instructions: "Update the outline to match where the chapter ended up."
+        instructions: "Send Acme the renewal quote we settled on."
       )
 
   Pass what the user wants to do next as `:instructions`: the same brief can
@@ -223,8 +223,8 @@ defmodule Sagents.Middleware.History do
     * `:title` - The earlier conversation's title. It is in the message, so a
       conversation titled from its first message gets a fitting title, and the
       user's transcript shows `Continue "title"`
-    * `:instructions` - What the user wants to do next, such as "update the
-      outline to match where the chapter ended up". Ask the user for it
+    * `:instructions` - What the user wants to do next, such as "send Acme
+      the renewal quote we settled on". Ask the user for it
     * `:display` - The message for the user's transcript, or `:none`. Default: a
       short line made from `:title` and `:instructions`. See
       `Sagents.AgentServer.add_message/3`
@@ -310,7 +310,7 @@ defmodule Sagents.Middleware.History do
 
       system_prompt:
         History.default_system_prompt() <>
-          "\\n\\nWhen the author asks to get back to a chapter, call `resume_work`."
+          "\\n\\nWhen the user asks to get back to a deal, call `resume_work`."
   """
   @spec default_system_prompt([:ask_history | :resume_work]) :: String.t()
   def default_system_prompt(tools \\ @tools) do
@@ -341,7 +341,7 @@ defmodule Sagents.Middleware.History do
       tool_descriptions: %{
         resume_work:
           History.default_tool_description(:resume_work) <>
-            " In `description`, include chapter titles and character names."
+            " In `description`, include account names and deal stages."
       }
   """
   @spec default_tool_description(:ask_history | :resume_work) :: String.t()

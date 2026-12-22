@@ -816,7 +816,7 @@ defmodule Sagents.FileSystem.FileSystemStateTest do
 
         def list_persisted_entries(_agent_id, _opts) do
           {:ok, file} =
-            Sagents.FileSystem.FileEntry.new_indexed_file("/Memories/Characters/Hero")
+            Sagents.FileSystem.FileEntry.new_indexed_file("/Memories/Accounts/Acme")
 
           {:ok, [file]}
         end
@@ -824,7 +824,7 @@ defmodule Sagents.FileSystem.FileSystemStateTest do
 
       state = add_persistence_config(state, TestPersistenceRichIndex)
 
-      file = state.files["/Memories/Characters/Hero"]
+      file = state.files["/Memories/Accounts/Acme"]
       assert file != nil
       assert file.loaded == false
     end

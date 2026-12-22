@@ -209,8 +209,8 @@ defmodule Sagents.AbilitySetSubAgentTest do
     scout =
       SubAgent.Config.new!(%{
         name: "scout",
-        description: "Scouts an outline",
-        system_prompt: "You scout outlines.",
+        description: "Checks a report",
+        system_prompt: "You check reports.",
         tools: [Function.new!(%{name: "echo", function: fn _args, _context -> {:ok, "ok"} end})]
       })
 

@@ -63,8 +63,8 @@ defmodule Sagents.Middleware.HaltableTest do
     test "re-emits the halt interrupt when resume_data is nil" do
       halt = %{
         type: :halt,
-        message: "Outline too coarse",
-        source_tool: "scout_outline",
+        message: "Report too coarse",
+        source_tool: "check_report",
         tool_call_id: "call_1"
       }
 
@@ -144,15 +144,15 @@ defmodule Sagents.Middleware.HaltableTest do
     test "preserves the halt message in the demoted tool result content" do
       halt = %{
         type: :halt,
-        message: "Outline needs subdivision before drafting.",
-        source_tool: "scout_outline"
+        message: "Report needs sections before review.",
+        source_tool: "check_report"
       }
 
       interrupt_result =
         LangChain.Message.ToolResult.new!(%{
           tool_call_id: "call_42",
           content: "Workflow halted",
-          name: "scout_outline",
+          name: "check_report",
           is_interrupt: true,
           interrupt_data: halt
         })
@@ -175,7 +175,7 @@ defmodule Sagents.Middleware.HaltableTest do
       assert ContentPart.content_to_string(demoted.content) =~ "Tool halted:"
 
       assert ContentPart.content_to_string(demoted.content) =~
-               "Outline needs subdivision before drafting."
+               "Report needs sections before review."
 
       assert ContentPart.content_to_string(demoted.content) =~ "proceed with their new request"
       assert cancelled.interrupt_data == nil
@@ -226,7 +226,7 @@ defmodule Sagents.Middleware.HaltableTest do
         LangChain.Message.ToolResult.new!(%{
           tool_call_id: "call_1",
           content: "Workflow halted",
-          name: "scout_outline",
+          name: "check_report",
           is_interrupt: true,
           interrupt_data: halt
         })
@@ -255,7 +255,7 @@ defmodule Sagents.Middleware.HaltableTest do
         LangChain.Message.ToolResult.new!(%{
           tool_call_id: "call_1",
           content: "Workflow halted",
-          name: "scout_outline",
+          name: "check_report",
           is_interrupt: true,
           interrupt_data: halt
         })

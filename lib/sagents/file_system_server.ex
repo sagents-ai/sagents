@@ -272,7 +272,7 @@ defmodule Sagents.FileSystemServer do
 
       iex> entries = list_entries({:user, 123})
       iex> Enum.map(entries, & &1.path)
-      ["/Characters/Hero", "/Notes/Outline"]
+      ["/Notes/Ideas", "/Reports/Q3 Summary"]
   """
   @spec list_entries(nil | term()) :: [FileEntry.t()]
   def list_entries(scope_key)
