@@ -710,6 +710,14 @@ defmodule Sagents.Agent do
     key is fired by the agent directly after `before_model` hooks complete,
     before the LLM call — it receives the prepared state as its single argument.
 
+    `resume/4` also fires the Sagents-specific `:on_subagent_resolved` key when
+    a sub-agent paused for approval finishes, before the agent continues. It
+    receives the `:subagent_hitl` interrupt data, `:completed` or `:failed`,
+    and the `LangChain.Message.ToolResult` now holding the sub-agent's result.
+    A sub-agent's result is patched into the state rather than produced by
+    running its tool again, so no LangChain tool-completion callback fires for
+    that call.
+
     This agent's own middleware callbacks (from `Middleware.collect_callbacks/1`)
     are always collected and run — supplying `:callbacks` adds to them rather
     than replacing them, so an ad-hoc handler never silently disables middleware
@@ -976,6 +984,8 @@ defmodule Sagents.Agent do
     result =
       case apply_handle_resume_hooks(agent, state, resume_data, agent.middleware, opts) do
         {:ok, updated_state} ->
+          notify_resolved_subagents(agent, state, updated_state, opts)
+
           # A switch held by the interrupt takes effect when the resume runs
           # the approved calls. The execute that follows is built for the new
           # set, so it is announced here.
@@ -983,6 +993,10 @@ defmodule Sagents.Agent do
           execute(agent, %{updated_state | interrupt_data: nil}, opts)
 
         {:interrupt, interrupted_state, new_interrupt_data} ->
+          # Of several interrupted sub-agents, some can finish while another
+          # pauses again.
+          notify_resolved_subagents(agent, state, interrupted_state, opts)
+
           {:interrupt, %{interrupted_state | interrupt_data: new_interrupt_data},
            new_interrupt_data}
 
@@ -994,6 +1008,38 @@ defmodule Sagents.Agent do
     # model (sub-agent HITL); stamping covers those messages too.
     UserRequest.stamp_result(result, state.user_request_seq)
   end
+
+  # A resumed sub-agent's result is patched into the state by the SubAgent
+  # middleware's handle_resume/5 rather than by running the `task` tool again,
+  # so the chain fires no tool-completion callback for that call. Each
+  # sub-agent interrupt whose placeholder result the resume hooks replaced is
+  # announced through `:on_subagent_resolved`, before the agent continues its
+  # turn. A sub-agent that paused again still has its placeholder and is not
+  # announced.
+  defp notify_resolved_subagents(%Agent{} = agent, %State{} = before, %State{} = resolved, opts) do
+    callbacks = AgentUtils.resolve_callbacks(agent.middleware, opts)
+
+    before.interrupt_data
+    |> subagent_interrupts()
+    |> Enum.each(fn %{tool_call_id: tool_call_id} = interrupt ->
+      with %ToolResult{is_interrupt: true} <- State.find_tool_result(before, tool_call_id),
+           %ToolResult{is_interrupt: false} = result <-
+             State.find_tool_result(resolved, tool_call_id) do
+        status = if result.is_error, do: :failed, else: :completed
+        fire_callback(callbacks, :on_subagent_resolved, [interrupt, status, result])
+      end
+    end)
+  end
+
+  defp subagent_interrupts(%{type: :subagent_hitl, tool_call_id: id} = interrupt)
+       when is_binary(id),
+       do: [interrupt]
+
+  defp subagent_interrupts(%{type: :multiple_interrupts, interrupts: interrupts})
+       when is_list(interrupts),
+       do: Enum.flat_map(interrupts, &subagent_interrupts/1)
+
+  defp subagent_interrupts(_interrupt_data), do: []
 
   defp apply_handle_resume_hooks(agent, state, resume_data, middleware, opts) do
     original_interrupt_data = state.interrupt_data
