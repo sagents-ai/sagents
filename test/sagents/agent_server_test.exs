@@ -582,6 +582,47 @@ defmodule Sagents.AgentServerTest do
       assert length(state.messages) == 2
     end
 
+    test "event callbacks do not capture the agent's tools or message history" do
+      tool_marker = "tool-description-marker"
+      history_marker = "history-content-marker"
+
+      tool =
+        LangChain.Function.new!(%{
+          name: "lookup",
+          description: tool_marker,
+          function: fn _args, _context -> {:ok, "ok"} end
+        })
+
+      agent = create_test_agent(tools: [tool])
+      agent_id = agent.agent_id
+      initial_state = State.new!(%{messages: [Message.new_user!(history_marker)]})
+      test_pid = self()
+
+      Agent
+      |> expect(:execute, fn _agent, state, opts ->
+        send(test_pid, {:callbacks, Keyword.fetch!(opts, :callbacks)})
+        {:ok, state}
+      end)
+
+      {:ok, _pid} =
+        AgentServer.start_link(
+          agent: agent,
+          initial_state: initial_state,
+          name: AgentServer.get_name(agent_id),
+          pubsub: nil
+        )
+
+      assert :ok = AgentServer.execute(agent_id)
+      assert_receive {:callbacks, callbacks}
+
+      # A closure serializes with the terms it captured, so a marker found in the
+      # binary means the callbacks hold that data.
+      captured = :erlang.term_to_binary(callbacks)
+
+      assert :binary.match(captured, tool_marker) == :nomatch
+      assert :binary.match(captured, history_marker) == :nomatch
+    end
+
     test "transitions to running status immediately", %{agent: agent, agent_id: agent_id} do
       initial_state = State.new!(%{messages: [Message.new_user!("Hello")]})
 
