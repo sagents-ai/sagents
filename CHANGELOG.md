@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.23.0
+
+Agents can now use a user's past conversations. The new `Sagents.Middleware.History` gives the main agent two tools: `ask_history`, which answers a question about past work, and `resume_work`, which finds earlier work and returns a short brief to continue from (goal, what is done, decisions, open items, a next step). Sub-agents do the searching and reading, each in its own context, so a long transcript never fills the main agent's context. An app can also offer a "Continue this conversation" button with `History.resume_conversation/3`. Searching goes through a new behaviour, `Sagents.ConversationSearch`, and `mix sagents.setup` now generates an implementation that uses PostgreSQL full-text search. See the new [Conversation History](https://github.com/sagents-ai/sagents/blob/main/docs/history.md) guide.
+
+**No breaking changes.** An existing app keeps working after the dependency bump. The few small behavior changes are listed under Changed and Fixed. Using History in an app generated before this release is opt-in, and needs one index migration and changes to generated code.
+
+### Upgrading from v0.22.x - v0.23.0
+
+Read
+[MIGRATION_PROMPT_v0.22.x_TO_v0.23.0.md](https://github.com/sagents-ai/sagents/blob/main/MIGRATION_PROMPT_v0.22.x_TO_v0.23.0.md).
+It is written to be handed to a coding agent. It applies the template changes to a conversations context you may have customized, adds the `ConversationSearch` module, and wires the middleware into your factory.
+
+- **Only needed to use History.** Skipping it leaves your app as it is.
+- **The paging from v0.22.0 comes first.** The `ConversationSearch` module reads conversations with `load_display_messages_page/3`.
+- **Build the index concurrently** in its own migration, and keep its expression and `WHERE` clause exactly as given. If they don't match the query, PostgreSQL ignores the index without an error.
+- **Decide what history may see** in the new `searchable_query` filter, such as leaving out archived conversations. Search, listing and reading by id all go through it.
+- An app that already has the generated `search_messages/2` keeps it. It is no longer generated, and `search_conversations/3` does not replace it: it is a separate function with a different purpose.
+
+### Added
+- `Sagents.Middleware.History` with the `ask_history` and `resume_work` tools, `resume_conversation/3` and `resume_message/2`. Results carry the conversation ids in `processed_content`, so a UI can link to the originals. https://github.com/sagents-ai/sagents/pull/267
+- History is checked in code:
+  - A conversation id a model submits must come from that call's own search results.
+  - Every read is checked against the agent's scope.
+  - The current conversation is never searched.
+  - Past tool calls are shown only as one line the app writes, and past tool results are never read, except an earlier `resume_work` brief.
+  
+  https://github.com/sagents-ai/sagents/pull/267
+- When a search picks one conversation, the agent is told to name it to the user, and is given the others that came close (`picked_by`, `also_considered`). When the sub-agent that chooses gives up, the conversations the search found come back as candidates for the user to pick from. https://github.com/sagents-ai/sagents/pull/267
+- Resuming a conversation that itself continued another carries the earlier brief forward, and may read the conversation it continued, one step back. https://github.com/sagents-ai/sagents/pull/267
+- Apps can fit History to their domain:
+  - `:system_prompt`, `:tool_descriptions` and `:display_texts` set what the main agent and the user see.
+  - `History.default_system_prompt/1` and `History.default_tool_description/1` return the built-in text to build on.
+  - `:answer_instructions`, `:finder_instructions` and `:distiller_instructions` add to each sub-agent's instructions.
+  
+  https://github.com/sagents-ai/sagents/pull/267
+- `Sagents.ConversationSearch` behaviour: `search/3`, `list_recent/2`, `read_conversation/3`, and an optional `describe_tool_call/2` that writes the one-line description of a past tool call. https://github.com/sagents-ai/sagents/pull/267
+- Generated code:
+  - `mix sagents.setup` generates a `ConversationSearch` module.
+  - The conversations context gains `search_conversations/3`, a ranked full-text search grouped by conversation, and its index.
+  - A match only in the title ranks below any match in the text.
+  
+  https://github.com/sagents-ai/sagents/pull/267
+- Generated conversations context, existing functions: `list_conversations/2` takes `:since` and `:searchable`, `get_conversation/3` takes `:searchable`, and `load_display_messages_page/3` takes `from: :start`. https://github.com/sagents-ai/sagents/pull/267
+- `docs/history.md` guide, and History in the README's middleware table. https://github.com/sagents-ai/sagents/pull/267
+
+### Changed
+- Cancelling a run reports a sub-agent started by a custom tool under that tool's name, not `"task"`. A tool call that started several sub-agents is reported once. https://github.com/sagents-ai/sagents/pull/267
+- General-purpose sub-agents don't inherit `History`, because its tools start sub-agents of their own. https://github.com/sagents-ai/sagents/pull/267
+- `SubAgent.start_subagent/5` is documented for a middleware's own tools. The docs include a working example and its `{:ok, text, %ToolResult{}}` result, and say that the call has no timeout and that killing the caller doesn't stop the sub-agent. https://github.com/sagents-ai/sagents/pull/267
+- The generated conversations context no longer has `search_messages/2`, which nothing called. https://github.com/sagents-ai/sagents/pull/267
+
+### Fixed
+- Metadata that a middleware message wrote during a run, such as the title from `ConversationTitle`'s background task, was lost when the run ended, because the run's result replaced the AgentServer's state. The server now keeps those keys. https://github.com/sagents-ai/sagents/pull/267
+- The `start_subagent/5` spec gave the wrong interrupt shape. It now matches the `{:interrupt, message, interrupt_data}` the function returns, which Dialyzer had flagged. https://github.com/sagents-ai/sagents/pull/267
+- `docs/conversations_architecture.md` names the generator task correctly (`mix sagents.setup`). https://github.com/sagents-ai/sagents/pull/267
+
 ## v0.22.1
 
 Middleware can now receive process messages sent to the AgentServer. A middleware that subscribes the server to a `Phoenix.PubSub` topic in `on_server_start/2` gets each broadcast in the new optional `handle_info/3` callback, so it can react when work finishes instead of polling for it. The AgentServer also no longer mistakes another process's task reply or `:DOWN` message for its own run's. Middleware can use `Task.async/1` and `Process.monitor/1` inside the server, and their messages arrive in `handle_info/3`.
