@@ -69,15 +69,21 @@ defmodule Sagents.AgentServerTaskMessagesTest do
 
   # A stubbed run that reports when it starts and blocks until the test sends
   # `{:finish, fun}`, so the run's result is the test's choice.
+  #
+  # The gate has no timeout. A timeout would end the run with a result the
+  # test did not choose whenever the runner is slow, and the test would then
+  # assert on that result. The run ends without `{:finish, fun}` only when the
+  # test process exits, so a failed test does not leave the server's
+  # `terminate/2` waiting on a run that never finishes.
   defp expect_gated_run(test_pid) do
     Agent
     |> expect(:execute, 1, fn _agent, state, _opts ->
+      test_ref = Process.monitor(test_pid)
       send(test_pid, {:run_started, self()})
 
       receive do
         {:finish, finisher} -> finisher.(state)
-      after
-        5_000 -> {:ok, state}
+        {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
       end
     end)
   end
