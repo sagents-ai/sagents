@@ -212,13 +212,13 @@ The generated context provides scope-filtered CRUD. Every public function takes 
 defmodule MyApp.Conversations do
   # Conversation CRUD
   def create_conversation(scope, attrs)
-  def get_conversation(scope, id)
+  def get_conversation(scope, id, opts \\ [])
   def get_conversation!(scope, id)
   def update_conversation(conversation, attrs)
   def delete_conversation(conversation)
   def delete_conversation(scope, id)
   def list_conversations(scope, opts \\ [])   # newest last_message_at first
-  def search_messages(scope, term)
+  def search_conversations(scope, query, opts \\ [])   # ranked excerpts, by conversation
 
   # Agent state
   def save_agent_state(scope, conversation_id, state)
@@ -400,10 +400,82 @@ MyApp.Conversations.load_display_messages_page(scope, id,
 
 Pages are cut at a cursor row (`before:`, `after:` or `around:` a display
 message id), not an offset, so rows written while the user is paging never
-shift a page. The result carries `more_before?` and `more_after?`, which say
+shift a page. `from: :start` gives the oldest rows, with no cursor. The result carries `more_before?` and `more_after?`, which say
 whether the conversation holds further rows on either side. Rows sort by
 `inserted_at`, then `sequence`, then `id`, an order with no ties, so a page
 boundary never repeats or skips a row.
+
+## Searching Conversations
+
+`search_conversations/3` finds a user's past conversations by what was said in them:
+
+```elixir
+MyApp.Conversations.search_conversations(scope, "device upgrades to macOS",
+  since: DateTime.add(DateTime.utc_now(), -30, :day),
+  limit: 5
+)
+# [
+#   %{
+#     conversation_id: "...",
+#     title: "macOS upgrades",
+#     last_message_at: ~U[...],
+#     score: 0.06,
+#     fragments: [
+#       %{display_message_id: "...", role: :user, text: "Plan the macOS upgrade ...", ...}
+#     ]
+#   }
+# ]
+```
+
+It searches user and assistant text, and conversation titles. Tool calls, tool results, thinking and narration are left out. A message can be found as soon as it is saved, so a conversation that stopped while waiting for an approval is found too.
+
+A conversation matches when it has any word of the query. Having more of the words ranks it higher, and so does being more recent. A conversation that matches by its title alone comes after every one that matches in its text, because a title is written from the first message and goes stale. `score` only orders the results of one call.
+
+Every search goes through the private `searchable_query/1` filter, which keeps every conversation in the scope. Customize it to leave some out of search, such as archived ones. `list_conversations/2` and `get_conversation/3` apply it when given `searchable: true`, as the generated `ConversationSearch` module does, so a conversation that search hides can't be read by its id either.
+
+Options: `:since`, `:limit` (default 8), `:fragments_per_conversation` (default 3) and `:exclude_conversation_ids`.
+
+To let an agent use these results, see [Conversation History](history.md).
+
+### Changing the Language
+
+The generated code uses PostgreSQL's `english` configuration, which matches different forms of a word ("upgrade", "upgrading") and ignores words like "the". To use another one, replace `english` in two places:
+
+1. the `display_messages_search_index` expression in the migration
+2. every search function in the context, `search_vector/1` included
+
+PostgreSQL uses the index only for a query with the same expression. If the two differ, the search still returns results, but it reads every message to find them.
+
+### Adding the Index to an Existing App
+
+`mix sagents.setup` creates the index together with the tables. On tables that already hold messages, build it concurrently so that messages can still be saved during the build:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddDisplayMessagesSearchIndex do
+  use Ecto.Migration
+
+  # CREATE INDEX CONCURRENTLY can't run in a transaction.
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up do
+    execute("""
+    CREATE INDEX CONCURRENTLY sagents_display_messages_search_index
+      ON sagents_display_messages
+      USING gin (to_tsvector('english'::regconfig, left(content->>'text', 100000)))
+      WHERE content_type = 'text' AND message_type IN ('user', 'assistant')
+    """)
+  end
+
+  def down do
+    execute("DROP INDEX CONCURRENTLY sagents_display_messages_search_index")
+  end
+end
+```
+
+Use your own table prefix in place of `sagents_`. If a concurrent build fails, it leaves an invalid index behind: drop that index before you run the migration again.
+
+The text is cut at 100,000 characters because a PostgreSQL `tsvector` can't be larger than 1 MB. Without the cut, saving a very large message would fail. The rest of such a message is not searchable.
 
 ## Serialization
 

@@ -418,6 +418,51 @@ defmodule Sagents.Middleware.ConversationTitleIntegrationTest do
       assert State.get_metadata(final_state, "conversation_title") == existing_title
     end
 
+    test "a title delivered while the run is going is kept when the run ends" do
+      agent = create_agent_with_title_middleware()
+      agent_id = agent.agent_id
+      test_pid = self()
+
+      {:ok, _server_pid} =
+        AgentServer.start_link(
+          agent: agent,
+          name: AgentServer.get_name(agent_id),
+          pubsub: {Phoenix.PubSub, :langchain_pubsub}
+        )
+
+      AgentServer.subscribe(agent_id)
+
+      # The agent's own call waits until the title is in, so the run ends after
+      # the title was delivered.
+      expect(ChatAnthropic, :call, 2, fn _model, messages, _tools ->
+        case List.last(messages) do
+          %Message{content: [%ContentPart{content: "Hello!"}]} ->
+            send(test_pid, {:agent_call_waiting, self()})
+
+            receive do
+              :finish -> {:ok, [Message.new_assistant!("Hi there!")]}
+            end
+
+          _title_request ->
+            {:ok, [Message.new_assistant!("Greeting")]}
+        end
+      end)
+
+      :ok = AgentServer.add_message(agent_id, Message.new_user!("Hello!"))
+
+      assert_receive {:agent_call_waiting, agent_call}, 1_000
+      assert_receive {:agent, {:conversation_title_generated, "Greeting", _agent_id}}, 1_000
+
+      assert State.get_metadata(AgentServer.get_state(agent_id), "conversation_title") ==
+               "Greeting"
+
+      send(agent_call, :finish)
+      assert_receive {:agent, {:status_changed, :idle, nil}}, 1_000
+
+      assert State.get_metadata(AgentServer.get_state(agent_id), "conversation_title") ==
+               "Greeting"
+    end
+
     test "only first message triggers title generation" do
       # Integration test: In a new conversation with multiple messages,
       # only the first message should trigger title generation

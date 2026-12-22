@@ -144,6 +144,7 @@ defmodule Sagents.MixProject do
           Sagents.Middleware.FileSystem,
           Sagents.Middleware.HumanInTheLoop,
           Sagents.Middleware.SubAgent,
+          Sagents.Middleware.History,
           Sagents.Middleware.Summarization,
           Sagents.Middleware.ConversationTitle,
           Sagents.Middleware.PatchToolCalls,
@@ -169,7 +170,8 @@ defmodule Sagents.MixProject do
         ],
         Persistence: [
           Sagents.Persistence.StateSerializer,
-          Sagents.Persistence.Hooks
+          Sagents.Persistence.Hooks,
+          Sagents.ConversationSearch
         ],
         "Process Management": [
           Sagents.Application,
@@ -208,6 +210,7 @@ defmodule Sagents.MixProject do
       "docs/observability.md",
       "docs/persistence.md",
       "docs/forking.md",
+      "docs/history.md",
       "docs/filesystem_setup.md",
       "docs/clustering.md",
       "docs/deployment.md"

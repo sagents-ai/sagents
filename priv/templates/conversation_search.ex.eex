@@ -1,0 +1,181 @@
+defmodule <%= module %> do
+  @moduledoc """
+  Implements `Sagents.ConversationSearch` with the conversations in
+  `<%= conversations_module %>`.
+
+  `Sagents.Middleware.History` uses it to look up a user's past conversations.
+  To search another way, with embeddings for example, change `search/3`. The
+  other two callbacks can stay as they are.
+
+  Every function reads through the context, so a conversation outside the scope
+  is never returned. All three callbacks see the same conversations: the
+  context's `searchable_query` filter decides which, so a conversation that
+  search hides can't be read by its id either. To narrow history by something
+  other than its owner, such as a project, put it in the agent's scope.
+  """
+
+  @behaviour Sagents.ConversationSearch
+
+  # Display rows read at a time. Many rows of a busy conversation are tool
+  # results and thinking, which are not returned.
+  @rows_per_read 100
+
+  @impl true
+  def search(scope, query, opts) do
+    {:ok, <%= conversations_module %>.search_conversations(scope, query, opts)}
+  end
+
+  @impl true
+  def list_recent(scope, opts) do
+    conversations =
+      <%= conversations_module %>.list_conversations(
+        scope,
+        Keyword.take(opts, [:since, :limit]) ++ [searchable: true]
+      )
+
+    {:ok, Enum.map(conversations, &summary/1)}
+  end
+
+  @impl true
+  def read_conversation(scope, conversation_id, opts) do
+    # A language model can choose the id, so it may not be a UUID at all, and
+    # the scoped read decides whether the conversation can be seen.
+    with {:ok, id} <- Ecto.UUID.cast(conversation_id),
+         {:ok, conversation} <-
+           <%= conversations_module %>.get_conversation(scope, id, searchable: true) do
+      limit = Keyword.get(opts, :limit, 30)
+
+      {entries, next_cursor} =
+        case Keyword.get(opts, :from, :end) do
+          :start -> {read_forward(scope, id, nil, limit, []), nil}
+          :end -> read_back(scope, id, opts[:cursor], limit, [])
+        end
+
+      {:ok, conversation |> summary() |> Map.merge(%{entries: entries, next_cursor: next_cursor})}
+    else
+      _invalid_or_not_found -> {:error, :not_found}
+    end
+  end
+
+  # Describes a tool call in one line, such as "Changed /Outlines/Chapter 12",
+  # for a model reading the conversation. The line is all of the call that the
+  # model sees. Returning nil uses the tool's display text, such as "Reading a
+  # file", which says what was done but not to what.
+  @impl true
+  def describe_tool_call(_tool_name, _arguments), do: nil
+
+  # Reads rows from `cursor` backward until there are `limit` entries. `newer`
+  # holds the entries found so far. Returns them with the cursor for the
+  # entries before them, or nil when there are no more rows.
+  defp read_back(scope, id, cursor, limit, newer) do
+    before = if cursor, do: [before: cursor], else: []
+
+    page =
+      <%= conversations_module %>.load_display_messages_page(
+        scope,
+        id,
+        [limit: @rows_per_read] ++ before
+      )
+
+    entries = entries(page.messages) ++ newer
+
+    cond do
+      length(entries) > limit ->
+        kept = Enum.take(entries, -limit)
+        {kept, hd(kept).display_message_id}
+
+      not page.more_before? ->
+        {entries, nil}
+
+      length(entries) == limit ->
+        {entries, hd(page.messages).id}
+
+      true ->
+        read_back(scope, id, hd(page.messages).id, limit, entries)
+    end
+  end
+
+  # Reads rows from the start until there are `limit` entries. `older` holds
+  # the entries found so far.
+  defp read_forward(scope, id, cursor, limit, older) do
+    start = if cursor, do: [after: cursor], else: [from: :start]
+
+    page =
+      <%= conversations_module %>.load_display_messages_page(
+        scope,
+        id,
+        [limit: @rows_per_read] ++ start
+      )
+
+    entries = older ++ entries(page.messages)
+
+    cond do
+      length(entries) >= limit -> Enum.take(entries, limit)
+      not page.more_after? -> entries
+      true -> read_forward(scope, id, List.last(page.messages).id, limit, entries)
+    end
+  end
+
+  # User and assistant text, and tool calls. Tool results are not returned:
+  # they are large, and can hold text from outside the user's control. The one
+  # exception is the result of `resume_work`, the brief that a conversation
+  # started from when it continued another. Sagents writes it from the user's
+  # own history.
+  defp entries(messages), do: Enum.flat_map(messages, &entry/1)
+
+  defp entry(%{content_type: "text", message_type: type, content: %{"text" => text}} = message)
+       when type in ["user", "assistant"] and is_binary(text) do
+    [
+      %{
+        display_message_id: message.id,
+        role: if(type == "user", do: :user, else: :assistant),
+        text: text,
+        inserted_at: message.inserted_at
+      }
+    ]
+  end
+
+  defp entry(%{content_type: "tool_call", content: %{"name" => name} = content} = message) do
+    [
+      %{
+        display_message_id: message.id,
+        role: :activity,
+        tool_name: name,
+        arguments: Map.get(content, "arguments") || %{},
+        display_text: Map.get(content, "display_text"),
+        inserted_at: message.inserted_at
+      }
+    ]
+  end
+
+  defp entry(
+         %{
+           content_type: "tool_result",
+           content: %{"name" => "resume_work", "content" => text} = content
+         } = message
+       )
+       when is_binary(text) do
+    if content["is_error"] do
+      []
+    else
+      [
+        %{
+          display_message_id: message.id,
+          role: :resumed,
+          text: text,
+          inserted_at: message.inserted_at
+        }
+      ]
+    end
+  end
+
+  defp entry(_other), do: []
+
+  defp summary(conversation) do
+    %{
+      conversation_id: conversation.id,
+      title: conversation.title,
+      last_message_at: conversation.last_message_at
+    }
+  end
+end

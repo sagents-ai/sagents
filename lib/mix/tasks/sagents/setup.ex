@@ -30,6 +30,8 @@ defmodule Mix.Tasks.Sagents.Setup do
     * **Coordinator module**: Session management and agent lifecycle orchestration
     * **AgentPersistence module**: Behaviour implementation for agent state persistence
     * **DisplayMessagePersistence module**: Behaviour implementation for display message persistence
+    * **ConversationSearch module**: Behaviour implementation that lets `Sagents.Middleware.History`
+      look up past conversations
 
   ## Options
 
@@ -102,6 +104,9 @@ defmodule Mix.Tasks.Sagents.Setup do
     agent_persistence_path = generate_agent_persistence(config)
     display_message_persistence_path = generate_display_message_persistence(config)
 
+    # Generate the search behind Sagents.Middleware.History
+    conversation_search_path = generate_conversation_search(config)
+
     # Generate AgentSubscriberSession (host-agnostic subscriber-side state model)
     agent_subscriber_session_path = generate_agent_subscriber_session(config)
 
@@ -113,6 +118,7 @@ defmodule Mix.Tasks.Sagents.Setup do
       factory_router_path,
       agent_persistence_path,
       display_message_persistence_path,
+      conversation_search_path,
       agent_subscriber_session_path | persistence_files
     ]
 
@@ -188,7 +194,8 @@ defmodule Mix.Tasks.Sagents.Setup do
       coordinator_module: opts[:coordinator] || "#{app_mod}.Agents.Coordinator",
       agent_persistence_module: "#{app_mod}.Agents.AgentPersistence",
       agent_subscriber_session_module: "#{app_mod}.Agents.AgentSubscriberSession",
-      display_message_persistence_module: "#{app_mod}.Agents.DisplayMessagePersistence"
+      display_message_persistence_module: "#{app_mod}.Agents.DisplayMessagePersistence",
+      conversation_search_module: "#{app_mod}.Agents.ConversationSearch"
     }
   end
 
@@ -202,6 +209,7 @@ defmodule Mix.Tasks.Sagents.Setup do
       module_to_path(config.agent_persistence_module),
       module_to_path(config.agent_subscriber_session_module),
       module_to_path(config.display_message_persistence_module),
+      module_to_path(config.conversation_search_module),
       module_to_path(config.context_module),
       module_to_path("#{config.context_module}.Conversation"),
       module_to_path("#{config.context_module}.AgentState"),
@@ -390,6 +398,22 @@ defmodule Mix.Tasks.Sagents.Setup do
     content = EEx.eval_file(template_path, binding)
 
     file_path = module_to_path(config.display_message_persistence_module)
+    File.mkdir_p!(Path.dirname(file_path))
+    File.write!(file_path, content)
+
+    file_path
+  end
+
+  defp generate_conversation_search(config) do
+    binding = [
+      module: config.conversation_search_module,
+      conversations_module: config.context_module
+    ]
+
+    template_path = Application.app_dir(:sagents, "priv/templates/conversation_search.ex.eex")
+    content = EEx.eval_file(template_path, binding)
+
+    file_path = module_to_path(config.conversation_search_module)
     File.mkdir_p!(Path.dirname(file_path))
     File.write!(file_path, content)
 

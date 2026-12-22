@@ -21,6 +21,7 @@ defmodule Sagents.AgentCancelSubAgentTest do
   alias Sagents.{Agent, AgentServer, ProcessRegistry, State, SubAgent}
   alias Sagents.RegistryUnavailableError
   alias Sagents.SubAgentsDynamicSupervisor
+  alias Sagents.TestingHelpers.TestResearchMiddleware
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.Function
   alias LangChain.Message
@@ -64,11 +65,19 @@ defmodule Sagents.AgentCancelSubAgentTest do
     })
   end
 
-  # Mock LLM: the parent's first call returns a task tool call; the sub-agent's
+  defp task_call do
+    ToolCall.new!(%{
+      call_id: "parent_tc_1",
+      name: "task",
+      arguments: %{"instructions" => "do slow research", "task_name" => "slow-researcher"}
+    })
+  end
+
+  # Mock LLM: the parent's first call returns `parent_call`; the sub-agent's
   # first call sleeps 5s to simulate being stuck mid-LLM-call. A cancel that
   # fails to kill the sub-agent lets the full sleep elapse and the assertions
   # time out.
-  defp stub_blocked_subagent_llm(test_pid) do
+  defp stub_blocked_subagent_llm(test_pid, parent_call) do
     ChatAnthropic
     |> stub(:call, fn _model, messages, _tools ->
       is_subagent_call =
@@ -93,21 +102,7 @@ defmodule Sagents.AgentCancelSubAgentTest do
         Process.sleep(5_000)
         {:ok, [Message.new_assistant!(%{content: "done"})]}
       else
-        msg =
-          Message.new_assistant!(%{
-            tool_calls: [
-              ToolCall.new!(%{
-                call_id: "parent_tc_1",
-                name: "task",
-                arguments: %{
-                  "instructions" => "do slow research",
-                  "task_name" => "slow-researcher"
-                }
-              })
-            ]
-          })
-
-        {:ok, [msg]}
+        {:ok, [Message.new_assistant!(%{tool_calls: [parent_call]})]}
       end
     end)
   end
@@ -117,15 +112,21 @@ defmodule Sagents.AgentCancelSubAgentTest do
   # broadcast rather than the sub-agent's own.
   defp start_parent_with_blocked_subagent(agent_id) do
     agent = make_parent_agent(agent_id, [slow_researcher_config()])
+    %{sub_pids: [sub_pid]} = start_parent_with_blocked_subagents(agent, task_call(), 1)
+    %{sub_pid: sub_pid}
+  end
+
+  defp start_parent_with_blocked_subagents(agent, parent_call, count) do
+    agent_id = agent.agent_id
 
     # Start the SubAgentsDynamicSupervisor that the SubAgent middleware needs.
     {:ok, _sup} = SubAgentsDynamicSupervisor.start_link(agent_id: agent_id)
 
-    stub_blocked_subagent_llm(self())
+    stub_blocked_subagent_llm(self(), parent_call)
 
     initial_state = State.new!(%{messages: [Message.new_user!("Research")]})
 
-    {:ok, server_pid} =
+    {:ok, _server_pid} =
       AgentServer.start_link(
         agent: agent,
         initial_state: initial_state,
@@ -137,18 +138,44 @@ defmodule Sagents.AgentCancelSubAgentTest do
 
     assert :ok = AgentServer.execute(agent_id)
 
-    # Wait for the sub-agent's LLM call to actually start. This proves the
-    # sub-agent process is up and blocked inside Process.sleep(5_000).
-    assert_receive :subagent_llm_started, 2_000
+    # Wait for every sub-agent's LLM call to actually start. This proves the
+    # sub-agent processes are up and blocked inside Process.sleep(5_000).
+    for _n <- 1..count, do: assert_receive(:subagent_llm_started, 2_000)
 
-    # Find the sub-agent pid by enumerating the per-agent supervisor's children.
+    # Find the sub-agent pids by enumerating the per-agent supervisor's children.
     sup_pid = SubAgentsDynamicSupervisor.whereis(agent_id)
     assert is_pid(sup_pid)
 
-    [{_id, sub_pid, :worker, _modules}] = DynamicSupervisor.which_children(sup_pid)
-    assert is_pid(sub_pid)
+    sub_pids =
+      for {_id, pid, :worker, _modules} <- DynamicSupervisor.which_children(sup_pid), do: pid
 
-    %{server_pid: server_pid, sub_pid: sub_pid}
+    assert length(sub_pids) == count
+
+    %{sub_pids: sub_pids}
+  end
+
+  # An agent whose `research` tool starts `parallel` sub-agents in one call.
+  defp start_parent_with_blocked_research(parallel) do
+    agent =
+      Agent.new!(
+        %{
+          agent_id: "parent-research-#{System.unique_integer([:positive])}",
+          model: test_model(),
+          middleware: [{TestResearchMiddleware, parallel: parallel}]
+        },
+        replace_default_middleware: true
+      )
+
+    call =
+      ToolCall.new!(%{
+        call_id: "research_tc_1",
+        name: "research",
+        arguments: %{"topic" => "wind power"}
+      })
+
+    agent
+    |> start_parent_with_blocked_subagents(call, parallel)
+    |> Map.put(:agent_id, agent.agent_id)
   end
 
   @tag :slow
@@ -222,5 +249,31 @@ defmodule Sagents.AgentCancelSubAgentTest do
     # is the acceptable outcome; losing the AgentServer is not.
     refute_receive {:agent, {:debug, {:subagent, _sub_id, {:subagent_cancelled, _ctx}}}},
                    300
+  end
+
+  @tag :slow
+  test "a custom tool's sub-agent is reported as cancelled under the tool's own name" do
+    %{agent_id: agent_id, sub_pids: [sub_pid]} = start_parent_with_blocked_research(1)
+    ref = Process.monitor(sub_pid)
+
+    assert :ok = AgentServer.cancel(agent_id)
+    assert_receive {:DOWN, ^ref, :process, ^sub_pid, _reason}, 2_000
+
+    assert_receive {:agent, {:tool_execution_update, :cancelled, update}}, 1_000
+    assert update == %{call_id: "research_tc_1", name: "research"}
+  end
+
+  @tag :slow
+  test "two sub-agents started by one call give one cancelled update" do
+    %{agent_id: agent_id, sub_pids: sub_pids} = start_parent_with_blocked_research(2)
+    refs = Enum.map(sub_pids, &Process.monitor/1)
+
+    assert :ok = AgentServer.cancel(agent_id)
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, _reason}, 2_000)
+
+    assert_receive {:agent, {:tool_execution_update, :cancelled, %{call_id: "research_tc_1"}}},
+                   1_000
+
+    refute_receive {:agent, {:tool_execution_update, :cancelled, _update}}, 200
   end
 end
