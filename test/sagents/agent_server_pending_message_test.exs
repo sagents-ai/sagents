@@ -34,14 +34,18 @@ defmodule Sagents.AgentServerPendingMessageTest do
   # A stubbed run that reports when it has started and then blocks until the
   # test releases it. Releasing with a function lets each test decide the
   # terminal result, which is how the five-clause drain policy gets covered.
+  # The gate has no timeout, so a slow runner cannot end the run with a result
+  # the test did not choose. It opens without a release only when the test
+  # process exits, so a failed test does not leave the server waiting on it.
   defp gated_run(test_pid) do
     fn _agent, state, _opts ->
       send(test_pid, {:run_started, state})
 
+      test_ref = Process.monitor(test_pid)
+
       receive do
         {:finish, finisher} -> finisher.(state)
-      after
-        5_000 -> {:ok, state}
+        {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
       end
     end
   end
@@ -170,10 +174,11 @@ defmodule Sagents.AgentServerPendingMessageTest do
       |> expect(:execute, 2, fn _agent, state, _opts ->
         send(test_pid, {:run_started, state})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           {:finish, f} -> f.(state)
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 
@@ -213,10 +218,11 @@ defmodule Sagents.AgentServerPendingMessageTest do
       |> expect(:execute, 2, fn _agent, state, _opts ->
         send(test_pid, {:run_started, state})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           {:finish, f} -> f.(state)
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 
@@ -259,10 +265,11 @@ defmodule Sagents.AgentServerPendingMessageTest do
       |> expect(:execute, 2, fn _agent, state, _opts ->
         send(test_pid, {:run_started, state})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           {:finish, f} -> f.(state)
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 
@@ -303,10 +310,11 @@ defmodule Sagents.AgentServerPendingMessageTest do
       |> expect(:execute, 2, fn _agent, state, _opts ->
         send(test_pid, {:run_started, state})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           {:finish, f} -> f.(state)
-        after
-          5_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 

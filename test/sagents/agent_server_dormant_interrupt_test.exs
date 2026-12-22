@@ -237,10 +237,11 @@ defmodule Sagents.AgentServerDormantInterruptTest do
       |> stub(:resume, fn _agent, state, _resume_data, _opts ->
         send(test_pid, :resumed)
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           :finish -> {:ok, state}
-        after
-          2_000 -> {:ok, state}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, state}
         end
       end)
 

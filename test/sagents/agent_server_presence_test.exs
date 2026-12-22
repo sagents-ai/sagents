@@ -255,10 +255,11 @@ defmodule Sagents.AgentServerPresenceTest do
       |> expect(:execute, fn _agent, _state, _callbacks ->
         send(test_pid, {:execution_started, self()})
 
+        test_ref = Process.monitor(test_pid)
+
         receive do
           :finish_execution -> {:ok, State.new!()}
-        after
-          2_000 -> {:ok, State.new!()}
+          {:DOWN, ^test_ref, :process, _pid, _reason} -> {:ok, State.new!()}
         end
       end)
 
