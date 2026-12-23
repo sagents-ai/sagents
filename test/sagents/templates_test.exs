@@ -378,6 +378,41 @@ defmodule Sagents.TemplatesTest do
       end
     end
 
+    test "search reports the words no conversation contains", %{source: source} do
+      body = function_body(source, "def search(scope, query, opts) do")
+      assert body =~ "MyApp.Conversations.unmatched_search_terms(scope, query, opts)"
+      assert body =~ "{:ok, hits, %{unmatched_terms: unmatched}}"
+
+      context = render_persistence("context.ex.eex")
+      assert {:ok, _ast} = Code.string_to_quoted(context)
+
+      body =
+        function_body(
+          context,
+          "def unmatched_search_terms(%Scope{} = scope, query, opts \\\\ []) when is_binary(query) do"
+        )
+
+      # A word that full-text search drops was never searched.
+      assert body =~ "numnode(websearch_to_tsquery('english', ?)) > 0"
+      assert body =~ "not exists(subquery(rows_with_word(scope, since, excluded)))"
+      assert body =~ "not exists(subquery(titles_with_word(scope, since, excluded)))"
+
+      # The same conditions as the search, so the two agree.
+      rows = function_body(context, "defp rows_with_word(")
+      assert rows =~ ~s|m.message_type in ["user", "assistant"]|
+      assert rows =~ "IS DISTINCT FROM 'narration'"
+      assert rows =~ "search_vector(m)"
+      assert rows =~ "scope_conversation_query(scope)"
+      assert rows =~ "search_filters(since, excluded)"
+
+      titles = function_body(context, "defp titles_with_word(")
+      assert titles =~ "scope_query(scope)"
+      assert titles =~ "search_filters(since, excluded)"
+
+      # Both split the query the same way.
+      assert function_body(context, "defp search_terms(") =~ "search_words()"
+    end
+
     test "reads from either end, with tool calls, and only resume_work results", %{
       source: source
     } do

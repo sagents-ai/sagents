@@ -20,9 +20,13 @@ defmodule <%= module %> do
   # results and thinking, which are not returned.
   @rows_per_read 100
 
+  # The hits, and the words of the query that no conversation contains, so the
+  # sub-agents can tell that a name the user gave appears nowhere.
   @impl true
   def search(scope, query, opts) do
-    {:ok, <%= conversations_module %>.search_conversations(scope, query, opts)}
+    hits = <%= conversations_module %>.search_conversations(scope, query, opts)
+    unmatched = <%= conversations_module %>.unmatched_search_terms(scope, query, opts)
+    {:ok, hits, %{unmatched_terms: unmatched}}
   end
 
   @impl true
