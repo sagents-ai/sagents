@@ -7,6 +7,7 @@ defmodule Sagents.Middleware.HistoryTest do
   alias LangChain.ChatModels.ChatAnthropic
   alias LangChain.Message.ContentPart
   alias LangChain.Message.ToolCall
+  alias LangChain.Message.ToolResult
   alias LangChain.TokenUsage
   alias Sagents.Agent
   alias Sagents.AgentServer
@@ -151,7 +152,19 @@ defmodule Sagents.Middleware.HistoryTest do
     )
   end
 
+  # The text and processed_content of a successful result, the shape most
+  # tests read. `run_result/4` gives the tool's return as it is.
   defp run(config, name, args, context) do
+    case run_result(config, name, args, context) do
+      {:ok, %ToolResult{content: content, processed_content: processed}} ->
+        {:ok, ContentPart.content_to_string(content), processed}
+
+      other ->
+        other
+    end
+  end
+
+  defp run_result(config, name, args, context) do
     %{function: fun} = Enum.find(History.tools(config), &(&1.name == name))
     fun.(args, context)
   end
@@ -1105,14 +1118,14 @@ defmodule Sagents.Middleware.HistoryTest do
   end
 
   describe "with an AgentServer" do
-    defp start_agent(ctx, scope) do
+    defp start_agent(ctx, scope, history_opts \\ []) do
       agent =
         Agent.new!(
           %{
             agent_id: ctx.agent_id,
             scope: scope,
             model: model(),
-            middleware: [{History, search: TestConversationSearch}]
+            middleware: [{History, [search: TestConversationSearch] ++ history_opts}]
           },
           replace_default_middleware: true
         )
@@ -1193,6 +1206,35 @@ defmodule Sagents.Middleware.HistoryTest do
 
       assert_receive {:DOWN, ^ref, :process, ^sub_agent, _reason}, 2_000
       assert_receive {:agent, {:tool_execution_update, :cancelled, %{name: "resume_work"}}}
+    end
+
+    test "the :completed event carries the result's display_data", ctx do
+      script(%{
+        :main => [{"resume_work", %{"conversation_id" => "c-macos"}}, "Picked it up."],
+        "submit_brief" => [{"submit_brief", brief()}]
+      })
+
+      start_agent(ctx, scope([macos()]))
+      :ok = History.resume_conversation(ctx.agent_id, "c-macos")
+
+      assert_receive {:agent,
+                      {:tool_execution_update, :completed,
+                       %{name: "resume_work", display_data: display_data}}},
+                     3_000
+
+      assert display_data == %{
+               outcome: :brief,
+               picked_by: :id,
+               conversations: [
+                 %{
+                   conversation_id: "c-macos",
+                   title: "macOS upgrades",
+                   last_message_at: macos().last_message_at
+                 }
+               ]
+             }
+
+      assert_receive {:agent, {:status_changed, :idle, nil}}, 3_000
     end
   end
 
@@ -1495,6 +1537,166 @@ defmodule Sagents.Middleware.HistoryTest do
       message = text(History.resume_message(42, title: " ", instructions: "\n"))
       assert message =~ "an earlier conversation of mine"
       assert message =~ "ask me what to do next"
+    end
+  end
+
+  describe "display_data" do
+    defp display_data(ctx, name, args, scope) do
+      assert {:ok, %ToolResult{display_data: data} = result} =
+               run_result(init!(ctx), name, args, context(ctx, scope))
+
+      # Stored by the application, so it must encode.
+      assert is_binary(Jason.encode!(data))
+      {data, result}
+    end
+
+    defp entry(conversation),
+      do: %{
+        conversation_id: conversation.conversation_id,
+        title: conversation.title,
+        last_message_at: conversation.last_message_at
+      }
+
+    test "an answer names the conversations it comes from, in its order", ctx do
+      script(%{
+        "submit_answer" => [
+          {"list_recent_conversations", %{}},
+          {"submit_answer",
+           %{
+             "found" => true,
+             "answer" => "Laptops on loan are skipped.",
+             "conversation_ids" => ["c-wifi", "c-macos"]
+           }}
+        ]
+      })
+
+      {data, result} =
+        display_data(
+          ctx,
+          "ask_history",
+          %{"question" => "Which laptops?"},
+          scope([macos(), wifi()])
+        )
+
+      assert data == %{outcome: :answer, conversations: [entry(wifi()), entry(macos())]}
+
+      # The answer is in the result, not in what a UI labels the call with.
+      assert result.processed_content.answer == "Laptops on loan are skipped."
+      refute inspect(data) =~ "skipped"
+    end
+
+    test "a brief named by its id is the one conversation, picked by id", ctx do
+      script(%{"submit_brief" => [{"submit_brief", brief()}]})
+
+      {data, _result} =
+        display_data(ctx, "resume_work", %{"conversation_id" => "c-macos"}, scope([macos()]))
+
+      assert data == %{outcome: :brief, conversations: [entry(macos())], picked_by: :id}
+    end
+
+    test "a brief a search picked says so, without the others that came close", ctx do
+      script(%{
+        "submit_candidates" => [
+          {"submit_candidates",
+           %{"candidates" => [pick("c-macos", "high"), pick("c-wifi", "low")]}}
+        ],
+        "submit_brief" => [{"submit_brief", brief()}]
+      })
+
+      {data, result} =
+        display_data(
+          ctx,
+          "resume_work",
+          %{"description" => "device upgrades to macOS"},
+          scope([macos(), wifi()])
+        )
+
+      assert data == %{outcome: :brief, conversations: [entry(macos())], picked_by: :search}
+      assert [%{conversation_id: "c-wifi"}] = result.processed_content.also_considered
+    end
+
+    test "the id is a string when the application's is not", ctx do
+      script(%{"submit_brief" => [{"submit_brief", brief()}]})
+      conversation = %{macos() | conversation_id: 42}
+
+      {data, result} =
+        display_data(ctx, "resume_work", %{"conversation_id" => "42"}, scope([conversation]))
+
+      assert [%{conversation_id: "42"}] = data.conversations
+      assert result.processed_content.conversation_ids == [42]
+    end
+
+    test "candidates are listed in the order the main agent sees them", ctx do
+      script(%{
+        "submit_candidates" => [
+          {"submit_candidates",
+           %{"candidates" => [pick("c-wifi", "high"), pick("c-macos", "high")]}}
+        ]
+      })
+
+      {data, _result} =
+        display_data(ctx, "resume_work", %{"description" => "upgrade"}, scope([macos(), wifi()]))
+
+      assert data == %{outcome: :candidates, conversations: [entry(wifi()), entry(macos())]}
+    end
+
+    test "candidates a finder could not compare carry the fallback", ctx do
+      for {description, turn, fallback} <- [
+            {"upgrade", {"search_conversations", %{"query" => "arc"}}, :search},
+            {"yesterday", {"list_recent_conversations", %{}}, :recent}
+          ] do
+        script(%{"submit_candidates" => List.duplicate(turn, 30)})
+
+        capture_log(fn ->
+          {data, _result} =
+            display_data(
+              ctx,
+              "resume_work",
+              %{"description" => description},
+              scope([macos(), wifi()])
+            )
+
+          assert data == %{
+                   outcome: :candidates,
+                   conversations: [entry(macos()), entry(wifi())],
+                   fallback: fallback
+                 }
+        end)
+
+        stop_supervised!(:script)
+      end
+    end
+
+    test "nothing found and not found list no conversations", ctx do
+      script(%{"submit_candidates" => [{"submit_candidates", %{"candidates" => []}}]})
+
+      for {args, scope, outcome} <- [
+            {%{"description" => "upgrade"}, scope([macos()]), :nothing_found},
+            {%{"conversation_id" => "c-empty"}, scope([conversation("c-empty", "Empty", 1, [])]),
+             :nothing_found},
+            {%{"conversation_id" => "c-macos"}, scope([wifi()]), :not_found}
+          ] do
+        {data, _result} = display_data(ctx, "resume_work", args, scope)
+        assert data == %{outcome: outcome, conversations: []}
+      end
+    end
+
+    test "errors carry no display_data", ctx do
+      script(%{})
+      config = init!(ctx)
+
+      assert {:error, _reason} =
+               run_result(config, "ask_history", %{}, context(ctx, scope([macos()])))
+
+      capture_log(fn ->
+        assert {:error, _reason} =
+                 run_result(
+                   config,
+                   "resume_work",
+                   %{"description" => "upgrade"},
+                   context(ctx, scope([macos()], %{fail: [:search]}))
+                 )
+      end)
     end
   end
 
