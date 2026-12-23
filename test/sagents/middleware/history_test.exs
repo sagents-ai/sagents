@@ -1691,6 +1691,114 @@ defmodule Sagents.Middleware.HistoryTest do
       end
     end
 
+    test "a finder that gives up says which words no conversation mentions", ctx do
+      script(%{
+        "submit_candidates" =>
+          List.duplicate({"search_conversations", %{"query" => "Daniel murderer"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:ok, %ToolResult{} = result} =
+                 run_result(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "Daniel upgrade"},
+                   context(ctx, scope([macos(), wifi()], %{report_unmatched: true}))
+                 )
+
+        text = ContentPart.content_to_string(result.content)
+        assert text =~ ~r/^No past conversation mentions: Daniel, murderer\. /
+        assert text =~ "found for the description's other words"
+        assert text =~ "ask whether one of them is the work"
+
+        # Still the near misses, for the user to see.
+        assert %{outcome: :candidates, fallback: :search} = result.processed_content
+        assert result.processed_content.unmatched_terms == ["Daniel", "murderer"]
+        assert result.processed_content.conversation_ids == ["c-macos", "c-wifi"]
+        refute Map.has_key?(result.display_data, :unmatched_terms)
+      end)
+    end
+
+    test "a finder that gives up without reported words is as before", ctx do
+      script(%{
+        "submit_candidates" => List.duplicate({"search_conversations", %{"query" => "arc"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:ok, text, result} =
+                 run(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "upgrade"},
+                   context(ctx, scope([macos(), wifi()]))
+                 )
+
+        refute Map.has_key?(result, :unmatched_terms)
+        assert text =~ ~r/^Past conversations could not be compared/
+        assert text =~ "ask which one they mean"
+      end)
+    end
+
+    test "an answerer that gives up names every word the searches reported", ctx do
+      script(%{
+        "submit_answer" =>
+          [
+            {"search_conversations", %{"query" => "Daniel upgrade"}},
+            {"search_conversations", %{"query" => "murderer upgrade"}}
+          ] ++ List.duplicate({"search_conversations", %{"query" => "upgrade"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:error, reason} =
+                 run(
+                   init!(ctx),
+                   "ask_history",
+                   %{"question" => "Daniel?"},
+                   context(ctx, scope([macos()], %{report_unmatched: true}))
+                 )
+
+        assert reason =~ "took too long"
+        assert reason =~ "No past conversation mentions: Daniel, murderer. Reason: "
+      end)
+    end
+
+    test "nothing found names the words", ctx do
+      script(%{
+        "submit_answer" => [
+          {"search_conversations", %{"query" => "Daniel murderer"}},
+          {"submit_answer", %{"found" => false}}
+        ]
+      })
+
+      assert {:ok, text, %{outcome: :nothing_found} = result} =
+               run(
+                 init!(ctx),
+                 "ask_history",
+                 %{"question" => "Daniel?"},
+                 context(ctx, scope([macos()], %{report_unmatched: true}))
+               )
+
+      assert text =~ "No past conversation mentions: Daniel, murderer. Say so"
+      assert result.unmatched_terms == ["Daniel", "murderer"]
+    end
+
+    test "a failed search names no words", ctx do
+      script(%{})
+
+      capture_log(fn ->
+        assert {:error, reason} =
+                 run(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "Daniel"},
+                   context(ctx, scope([macos()], %{report_unmatched: true, fail: [:search]}))
+                 )
+
+        assert reason =~ "could not be searched"
+        refute reason =~ "mentions"
+      end)
+    end
+
     test "the sub-agents are told what to do when a name is mentioned nowhere", ctx do
       script(%{"submit_answer" => [{"submit_answer", %{"found" => false}}]})
       run(init!(ctx), "ask_history", %{"question" => "wifi?"}, context(ctx, scope([wifi()])))
