@@ -50,7 +50,7 @@ defmodule Sagents.MixProject do
   defp deps do
     [
       # Core dependency - the LangChain library
-      {:langchain, ">= 0.17.0"},
+      {:langchain, ">= 0.18.0"},
       # {:langchain, path: "../my_langchain"},
 
       # Required dependencies

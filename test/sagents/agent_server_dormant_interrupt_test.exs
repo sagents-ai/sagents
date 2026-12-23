@@ -428,5 +428,9 @@ defmodule Sagents.AgentServerDormantInterruptTest do
     test "keeps the default tool's name" do
       assert %{call_id: "call_1", name: "ask_user"} = answer_and_collect_completed("ask_user")
     end
+
+    test "carries a display_data key like every :completed event" do
+      assert %{display_data: nil} = answer_and_collect_completed("ask_user")
+    end
   end
 end

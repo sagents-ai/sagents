@@ -166,8 +166,7 @@ defmodule Sagents.AgentServerSubagentResumeDisplayTest do
                       {:tool_execution_update, :completed, %{call_id: "parent_tc"} = info}},
                      5_000
 
-      assert info.name == "task"
-      assert info.result == "Done."
+      assert %{name: "task", result: "Done.", display_data: nil} = info
 
       # The parent's own reply is saved only after the task call is resolved.
       assert [
