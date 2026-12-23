@@ -1114,6 +1114,21 @@ defmodule Sagents.Middleware.HistoryTest do
       instructions = text(system)
       assert instructions =~ "You have 15 turns. Submit before you run out"
       assert instructions =~ "that is the answer: submit them, each `medium`"
+      assert instructions =~ "only if it is about the names or the specific subject"
+      assert instructions =~ "the work is not in the past conversations: submit an empty list"
+    end
+
+    test "the answerer is told its turns, and when nothing answers the question", ctx do
+      script(%{"submit_answer" => [{"submit_answer", %{"found" => false}}]})
+
+      run(init!(ctx), "ask_history", %{"question" => "wifi?"}, context(ctx, scope([wifi()])))
+
+      assert_received {:model_call, "submit_answer", [system | _rest], _tools}
+      instructions = text(system)
+      assert instructions =~ "You have 15 turns. Submit before you run out"
+      assert instructions =~ "only if it is about the names or the specific subject"
+      assert instructions =~ "find no conversation about them, nothing answers the question"
+      assert instructions =~ "submit `found: false`"
     end
   end
 

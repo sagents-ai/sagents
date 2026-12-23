@@ -308,9 +308,17 @@ defmodule Sagents.Middleware.History.Readers do
 
     #{@card_note}
 
+    The search finds conversations with any of the words, so it nearly always returns \
+    something. A conversation answers the question only if it is about the names or the \
+    specific subject in it, not if it shares ordinary words with it. When two or three \
+    searches with the question's names and subject, one of them in other words, find no \
+    conversation about them, nothing answers the question.
+
     Answer only from what you read. When conversations disagree, the later one counts; \
     say so. If you found nothing that answers the question, submit `found: false`. \
     That is a good answer, and a guess is not.
+
+    You have #{@reader_max_runs} turns. Submit before you run out, with what you have.
 
     #{@data_rule}\
     """
@@ -334,6 +342,13 @@ defmodule Sagents.Middleware.History.Readers do
     - `low`: only loosely related.
 
     Submit an empty list if nothing is related.
+
+    The search finds conversations with any of the words, so it nearly always returns \
+    something. A conversation is the work only if it is about the names or the specific \
+    subject in the description, not if it shares ordinary words with it. When two or \
+    three searches with the description's names and subject, one of them in other words, \
+    find no conversation about them, the work is not in the past conversations: submit \
+    an empty list.
 
     If several conversations fit and their cards don't tell you which the user means, \
     that is the answer: submit them, each `medium`. The user will choose. Don't read \
