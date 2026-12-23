@@ -1236,6 +1236,31 @@ defmodule Sagents.Middleware.HistoryTest do
 
       assert_receive {:agent, {:status_changed, :idle, nil}}, 3_000
     end
+
+    test "a display text function labels the running call", ctx do
+      script(%{
+        :main => [{"resume_work", %{"conversation_id" => "c-macos"}}, "Picked it up."],
+        "submit_brief" => [{"submit_brief", brief()}]
+      })
+
+      start_agent(ctx, scope([macos()]),
+        display_texts: %{
+          resume_work: fn
+            %{"conversation_id" => id} -> "Picking up #{id}"
+            _args -> nil
+          end
+        }
+      )
+
+      :ok = History.resume_conversation(ctx.agent_id, "c-macos")
+
+      assert_receive {:agent,
+                      {:tool_execution_update, :executing,
+                       %{name: "resume_work", display_text: "Picking up c-macos"}}},
+                     3_000
+
+      assert_receive {:agent, {:status_changed, :idle, nil}}, 3_000
+    end
   end
 
   describe "a brief picked by a search" do
@@ -1744,7 +1769,11 @@ defmodule Sagents.Middleware.HistoryTest do
             [tool_descriptions: %{resume_work: ""}],
             [tool_descriptions: %{ask_history: "x"}, tools: [:resume_work]],
             [display_texts: %{resume_work: :x}],
-            [display_texts: %{resume_work: String.duplicate("x", 201)}]
+            [display_texts: %{resume_work: 1}],
+            [display_texts: %{resume_work: String.duplicate("x", 201)}],
+            [display_texts: %{resume_work: fn -> "x" end}],
+            [display_texts: %{resume_work: fn _args, _more -> "x" end}],
+            [tool_descriptions: %{resume_work: fn _args -> "x" end}]
           ] do
         assert {:error, reason} = init(opts)
         assert is_binary(reason), "no message for #{inspect(opts)}"
@@ -1835,6 +1864,59 @@ defmodule Sagents.Middleware.HistoryTest do
 
       assert_received {:search_callback, :search, [_query, opts]}
       assert opts[:since] == nil
+    end
+  end
+
+  describe "display_texts from the arguments" do
+    defp init_labels(display_texts) do
+      {:ok, config} =
+        History.init(
+          agent_id: "a",
+          model: model(),
+          search: TestConversationSearch,
+          display_texts: display_texts
+        )
+
+      config |> History.tools() |> Map.new(&{&1.name, &1})
+    end
+
+    test "a function labels each call, over the built-in text", _ctx do
+      tools =
+        init_labels(%{
+          resume_work: fn
+            %{"description" => description} -> "Finding: " <> description
+            _args -> nil
+          end
+        })
+
+      resume = tools["resume_work"]
+      assert resume.display_text == "Picking up earlier work"
+      assert resume.display_text_from_args.(%{"description" => "macOS"}) == "Finding: macOS"
+      assert resume.display_text_from_args.(%{"conversation_id" => "c-1"}) == nil
+
+      # The other tool is as it was.
+      assert tools["ask_history"].display_text == "Looking through past conversations"
+      assert tools["ask_history"].display_text_from_args == nil
+    end
+
+    test "a string is the label of every call, with no function", _ctx do
+      tools = init_labels(%{resume_work: "Finding the earlier chat"})
+      assert tools["resume_work"].display_text == "Finding the earlier chat"
+      assert tools["resume_work"].display_text_from_args == nil
+    end
+
+    test "a label is one line of at most 200 characters, cut at a word", _ctx do
+      %{"ask_history" => ask} = init_labels(%{ask_history: fn %{"q" => q} -> q end})
+
+      long = String.duplicate("macOS upgrade ", 20)
+      label = ask.display_text_from_args.(%{"q" => long})
+      assert String.length(label) <= 200
+      assert String.ends_with?(label, "upgrade") or String.ends_with?(label, "macOS")
+      assert String.starts_with?(long, label)
+
+      assert ask.display_text_from_args.(%{"q" => "Which\n  laptops?\n"}) == "Which laptops?"
+      assert ask.display_text_from_args.(%{"q" => "  "}) == nil
+      assert ask.display_text_from_args.(%{"q" => :not_text}) == nil
     end
   end
 

@@ -43,7 +43,18 @@ defmodule Sagents.Middleware.History do
     tool's description, used as written. Tools left out keep theirs. Build on
     the built-in text with `default_tool_description/1`.
   - `:display_texts` - A map from `:ask_history` or `:resume_work` to the text
-    the user sees while the tool runs, at most 200 characters.
+    the user sees while the tool runs: a string of at most 200 characters, or a
+    function that receives the call's arguments map and returns a label or
+    `nil`. With a function, the tool's built-in text shows while the arguments
+    stream and whenever the function gives `nil`. A label from a function is
+    put on one line and cut to 200 characters at a word boundary.
+
+        display_texts: %{
+          ask_history: fn
+            %{"question" => question} when is_binary(question) -> "Looking for: " <> question
+            _args -> nil
+          end
+        }
   - `:answer_instructions` - Text added to the instructions of the sub-agent
     that answers `ask_history`.
   - `:finder_instructions` - Text added to the instructions of the sub-agent
@@ -156,6 +167,7 @@ defmodule Sagents.Middleware.History do
   alias LangChain.Message.ContentPart
   alias LangChain.Message.ToolResult
   alias Sagents.AgentServer
+  alias Sagents.Message.DisplayHelpers
   alias Sagents.Middleware.History.Lookup
   alias Sagents.Middleware.History.Readers
 
@@ -391,7 +403,8 @@ defmodule Sagents.Middleware.History do
              :display_texts,
              tools,
              @default_display_texts,
-             @max_display_text
+             @max_display_text,
+             functions?: true
            ),
          :ok <- validate_text(opts, :answer_instructions),
          :ok <- validate_text(opts, :finder_instructions),
@@ -412,7 +425,7 @@ defmodule Sagents.Middleware.History do
          tools: tools,
          prompt: prompt,
          descriptions: descriptions,
-         display_texts: display_texts,
+         display_texts: Map.new(display_texts, &display_text/1),
          customized: Enum.filter(@text_options, &(opts[&1] != nil)),
          subagents: subagents
        }}
@@ -435,7 +448,8 @@ defmodule Sagents.Middleware.History do
     Function.new!(%{
       name: "ask_history",
       description: config.descriptions.ask_history,
-      display_text: config.display_texts.ask_history,
+      display_text: config.display_texts.ask_history.text,
+      display_text_from_args: config.display_texts.ask_history.from_args,
       parameters_schema: %{
         type: "object",
         properties: %{
@@ -457,7 +471,8 @@ defmodule Sagents.Middleware.History do
     Function.new!(%{
       name: "resume_work",
       description: config.descriptions.resume_work,
-      display_text: config.display_texts.resume_work,
+      display_text: config.display_texts.resume_work.text,
+      display_text_from_args: config.display_texts.resume_work.from_args,
       parameters_schema: %{
         type: "object",
         properties: %{
@@ -898,12 +913,16 @@ defmodule Sagents.Middleware.History do
 
   # A map from tool to text, merged over the defaults of the enabled tools. A key
   # for a tool that is not enabled is nearly always a mistake, so it is refused.
-  defp validate_tool_texts(opts, key, tools, defaults, max_length) do
+  # With `functions?: true`, a text may also be a function of the call's
+  # arguments.
+  defp validate_tool_texts(opts, key, tools, defaults, max_length, validate_opts \\ []) do
+    functions? = Keyword.get(validate_opts, :functions?, false)
+
     case Keyword.get(opts, key, %{}) do
       texts when is_map(texts) ->
         texts
         |> Enum.find_value(fn {tool, text} ->
-          tool_text_error(key, tools, max_length, tool, text)
+          tool_text_error(key, tools, max_length, functions?, tool, text)
         end)
         |> case do
           nil -> {:ok, defaults |> Map.take(tools) |> Map.merge(texts)}
@@ -915,10 +934,18 @@ defmodule Sagents.Middleware.History do
     end
   end
 
-  defp tool_text_error(key, tools, max_length, tool, text) do
+  defp tool_text_error(key, tools, max_length, functions?, tool, text) do
     cond do
       tool not in tools ->
         {:error, "#{inspect(key)} has #{inspect(tool)}, which is not in :tools #{inspect(tools)}"}
+
+      functions? and is_function(text, 1) ->
+        nil
+
+      functions? and (not is_binary(text) or text == "") ->
+        {:error,
+         "#{inspect(key)} for #{inspect(tool)} must be a non-empty string or a function of " <>
+           "one argument, got: #{inspect(text)}"}
 
       not is_binary(text) or text == "" ->
         {:error,
@@ -930,5 +957,16 @@ defmodule Sagents.Middleware.History do
       true ->
         nil
     end
+  end
+
+  # A display text from the options, as the tool uses it. A function labels each
+  # call from its arguments; while the arguments stream, or when it gives no
+  # label, the tool's built-in text shows.
+  defp display_text({tool, text}) when is_binary(text),
+    do: {tool, %{text: text, from_args: nil}}
+
+  defp display_text({tool, label}) when is_function(label, 1) do
+    from_args = fn args -> DisplayHelpers.clean_label(label.(args), @max_display_text) end
+    {tool, %{text: Map.fetch!(@default_display_texts, tool), from_args: from_args}}
   end
 end

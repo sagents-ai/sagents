@@ -518,4 +518,38 @@ defmodule Sagents.Message.DisplayHelpers do
   defp role_to_message_type(:user), do: :user
   defp role_to_message_type(:assistant), do: :assistant
   defp role_to_message_type(:tool), do: :tool
+
+  @doc false
+  # A tool call's label is a single line in a UI: whitespace runs (newlines
+  # included) collapse to one space, and a long label is cut at the last word
+  # boundary within `max_length`, or hard at `max_length` when it has no space
+  # there. Gives `nil` for a non-string or a label with no text.
+  @spec clean_label(any(), pos_integer()) :: String.t() | nil
+  def clean_label(label, max_length) when is_binary(label) do
+    case label |> String.replace(~r/\s+/u, " ") |> String.trim() do
+      "" -> nil
+      collapsed -> cut_label(collapsed, max_length)
+    end
+  end
+
+  def clean_label(_label, _max_length), do: nil
+
+  defp cut_label(label, max_length) do
+    if String.length(label) <= max_length do
+      label
+    else
+      cut = String.slice(label, 0, max_length)
+
+      # When the character after the cut is a space, the cut already ends on a
+      # word boundary.
+      if String.at(label, max_length) == " " do
+        String.trim_trailing(cut)
+      else
+        case cut |> String.split(" ") |> Enum.drop(-1) do
+          [] -> cut
+          words -> words |> Enum.join(" ") |> String.trim_trailing()
+        end
+      end
+    end
+  end
 end

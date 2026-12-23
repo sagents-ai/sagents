@@ -268,6 +268,7 @@ defmodule Sagents.Middleware.SubAgent do
                                         "as `task_name` and provide clear `instructions` describing what the " <>
                                         "handler should accomplish. Do not guess at task types on your own."
 
+  alias Sagents.Message.DisplayHelpers
   alias Sagents.Modes.AgentExecution
   alias Sagents.State
   alias Sagents.SubAgent
@@ -609,7 +610,7 @@ defmodule Sagents.Middleware.SubAgent do
   # nil (the tool's static "Running task").
   @spec task_display_text(map(), %{String.t() => String.t()}) :: String.t() | nil
   defp task_display_text(args, display_texts_map) do
-    case sanitize_title(Map.get(args, "title")) do
+    case DisplayHelpers.clean_label(Map.get(args, "title"), @title_max_length) do
       nil -> Map.get(display_texts_map, Map.get(args, "task_name"))
       title -> title
     end
@@ -627,38 +628,6 @@ defmodule Sagents.Middleware.SubAgent do
     do: Map.put(interrupt, :display_text, label)
 
   defp put_label(interrupt, _label), do: interrupt
-
-  # A title is a single-line UI label: whitespace runs (newlines included)
-  # collapse to one space, and a long title is cut at the last word boundary
-  # within the limit, or hard at the limit when it has no space there.
-  @spec sanitize_title(any()) :: String.t() | nil
-  defp sanitize_title(title) when is_binary(title) do
-    case title |> String.replace(~r/\s+/u, " ") |> String.trim() do
-      "" -> nil
-      collapsed -> truncate_title(collapsed)
-    end
-  end
-
-  defp sanitize_title(_title), do: nil
-
-  defp truncate_title(title) do
-    if String.length(title) <= @title_max_length do
-      title
-    else
-      cut = String.slice(title, 0, @title_max_length)
-
-      # When the character after the cut is a space, the cut already ends on a
-      # word boundary.
-      if String.at(title, @title_max_length) == " " do
-        String.trim_trailing(cut)
-      else
-        case cut |> String.split(" ") |> Enum.drop(-1) do
-          [] -> cut
-          words -> words |> Enum.join(" ") |> String.trim_trailing()
-        end
-      end
-    end
-  end
 
   # A general-purpose sub-agent can start in any mode the parent's switcher
   # declares. Without modes the schema is unchanged.
