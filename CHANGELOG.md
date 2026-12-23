@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.23.3
+
+A UI can now show what the History middleware's tools found and what they are looking for. `ask_history` and `resume_work` results carry `display_data`, so a tool card can name the conversation that was picked up, the conversations an answer came from, or that nothing was found. A `:display_texts` entry can be a function of the call's arguments, so the card can say what is being looked for while the tool runs.
+
+**No breaking changes** for agents that run the History tools through `AgentServer` or `LLMChain`. Code that calls a History tool's `function` directly gets a different return shape; see below.
+
+### Upgrading from v0.23.2 - v0.23.3
+
+- **Optional:** an app that persists tool status can store `display_data` from `update_tool_status/4` on `:completed` for `ask_history` and `resume_work` calls, so the card still shows it after a reload. Stored as JSON, its keys and outcome values come back as strings, and `last_message_at` as an ISO 8601 string.
+- **Only if your code calls a History tool's `function` directly** (for example in a test): it now returns `{:ok, %LangChain.Message.ToolResult{}}` instead of `{:ok, text, processed_content}`. The text is in `content`, and `processed_content` is unchanged.
+
+### Added
+- `Sagents.Middleware.History` results carry `display_data` for labeling the call in a UI: the `outcome` and the `conversations` involved (`conversation_id` as a string, `title`, `last_message_at`), plus `picked_by` for a brief and `fallback` for candidates when set. It is on the `:completed` `tool_execution_update` event and in `update_tool_status/4`. Errors carry none. https://github.com/sagents-ai/sagents/pull/278
+- A `:display_texts` entry of `Sagents.Middleware.History` can be a function that receives the call's arguments and returns a label, or `nil` for the built-in text. The built-in text also shows while the arguments stream. Labels are put on one line and cut to 200 characters at a word boundary. https://github.com/sagents-ai/sagents/pull/278
+
+### Changed
+- The History tools return a `%ToolResult{}` rather than `{:ok, text, processed_content}`. The result text and `processed_content` are unchanged. https://github.com/sagents-ai/sagents/pull/278
+
 ## v0.23.2
 
 A tool can hand the UI structured data to show its call with, such as the item it picked or the candidates it found. The `:completed` tool event now carries the tool result's `display_data`. A sub-agent that was paused for approval and then finishes is now reported as completed or failed with its real result, so its `task` call no longer stays on "awaiting approval". Each run also uses less memory, because the event callbacks no longer copy the agent's tools and messages into the execution task.
