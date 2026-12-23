@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.23.2
+
+A tool can hand the UI structured data to show its call with, such as the item it picked or the candidates it found. The `:completed` tool event now carries the tool result's `display_data`. A sub-agent that was paused for approval and then finishes is now reported as completed or failed with its real result, so its `task` call no longer stays on "awaiting approval". Each run also uses less memory, because the event callbacks no longer copy the agent's tools and messages into the execution task.
+
+**No breaking changes.** Sagents now requires LangChain `>= 0.18.0`. See the [LangChain changelog](https://github.com/brainlid/langchain/blob/v0.18.0/CHANGELOG.md) for what that release adds and changes.
+
+### Upgrading from v0.23.1 - v0.23.2
+
+- **LangChain v0.18.0 is now the minimum.** Read its [upgrade notes](https://github.com/brainlid/langchain/blob/v0.18.0/CHANGELOG.md) for anything that affects your app's own LangChain use.
+- **Optional:** an app that persists tool status can store `display_data` from `update_tool_status/4` on `:completed`, so the call still shows it after a reload. The tool result does not keep it in storage.
+
+### Added
+- The `:completed` `tool_execution_update` event, and the `tool_info` passed to `DisplayMessagePersistence.update_tool_status/4`, carry `display_data` from the tool result. Every `:completed` event has the key. It is `nil` when the tool sets none. `result` is unchanged. https://github.com/sagents-ai/sagents/pull/269
+
+### Changed
+- Requires LangChain `>= 0.18.0`. https://github.com/sagents-ai/sagents/pull/269
+- `Agent.resume/4` fires the `:on_subagent_resolved` callback when a sub-agent paused for approval finishes. The callback now takes three arguments: the interrupt data, `:completed` or `:failed`, and the `ToolResult`. Nothing called it before, so a two-argument handler never ran. https://github.com/sagents-ai/sagents/pull/275
+- AgentServer's event callbacks capture only the server state fields they use, so each run no longer copies the agent's tools, middleware config and message history into the execution task. https://github.com/sagents-ai/sagents/pull/265
+
+### Fixed
+- When a sub-agent paused for approval is resumed and finishes, the parent's `task` call is reported as `:completed` or `:failed` with the sub-agent's actual result or error. Its persisted placeholder is resolved through `resolve_tool_result/4`. Before, the call stayed on "awaiting approval" and the placeholder was never replaced. https://github.com/sagents-ai/sagents/pull/275
+
 ## v0.23.1
 
 Dependency update release. The library code is unchanged from v0.23.0.
