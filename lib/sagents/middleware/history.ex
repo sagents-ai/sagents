@@ -141,7 +141,7 @@ defmodule Sagents.Middleware.History do
   with the id as a string. `title` and `last_message_at` may be `nil`.
 
   `display_data` is on the `:completed` `tool_execution_update` event and in the
-  `tool_info` given to `Sagents.DisplayMessagePersistence.update_tool_status/4`.
+  `tool_info` given to `c:Sagents.DisplayMessagePersistence.update_tool_status/4`.
   The tool result does not keep it in storage, so an application that shows it
   after a reload stores it there. Stored as JSON, its keys and outcome values
   come back as strings, and `last_message_at` as an ISO 8601 string. Errors carry
