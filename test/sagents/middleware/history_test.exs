@@ -1589,7 +1589,12 @@ defmodule Sagents.Middleware.HistoryTest do
       log =
         capture_log(fn ->
           assert {:ok, _text, %{outcome: :nothing_found}} =
-                   run(init!(ctx), "ask_history", %{"question" => "Daniel?"}, context(ctx, scope))
+                   run(
+                     init!(ctx),
+                     "ask_history",
+                     %{"question" => "Contoso?"},
+                     context(ctx, scope)
+                   )
         end)
 
       stop_supervised!(:script)
@@ -1601,7 +1606,7 @@ defmodule Sagents.Middleware.HistoryTest do
       {[result], log} =
         answer_turns(
           ctx,
-          [{"search_conversations", %{"query" => "Daniel upgrade"}}],
+          [{"search_conversations", %{"query" => "Contoso upgrade"}}],
           scope([macos()], %{report_unmatched: true})
         )
 
@@ -1614,17 +1619,17 @@ defmodule Sagents.Middleware.HistoryTest do
         answer_turns(
           ctx,
           [
-            {"search_conversations", %{"query" => "Daniel upgrade"}},
-            {"search_conversations", %{"query" => "Daniel murderer"}},
+            {"search_conversations", %{"query" => "Contoso upgrade"}},
+            {"search_conversations", %{"query" => "Contoso firewall"}},
             {"list_recent_conversations", %{}}
           ],
           scope([macos()], %{report_unmatched: true})
         )
 
-      assert ["No conversation mentions: Daniel.", cards] = String.split(some, "\n", parts: 2)
+      assert ["No conversation mentions: Contoso.", cards] = String.split(some, "\n", parts: 2)
       assert cards =~ "c-macos"
 
-      assert none == "No conversations found.\nNo conversation mentions: Daniel, murderer."
+      assert none == "No conversations found.\nNo conversation mentions: Contoso, firewall."
 
       # Listing has no words to report on.
       refute recent =~ "No conversation mentions"
@@ -1634,7 +1639,7 @@ defmodule Sagents.Middleware.HistoryTest do
       {[result], _log} =
         answer_turns(
           ctx,
-          [{"search_conversations", %{"query" => "Daniel upgrade"}}],
+          [{"search_conversations", %{"query" => "Contoso upgrade"}}],
           scope([macos()])
         )
 
@@ -1643,8 +1648,8 @@ defmodule Sagents.Middleware.HistoryTest do
 
     test "the finder's first results name them, from a search or the latest", ctx do
       for {description, heading} <- [
-            {"Daniel upgrade", "A search for that description returned these"},
-            {"Daniel yesterday", "These are the latest conversations"}
+            {"Contoso upgrade", "A search for that description returned these"},
+            {"Contoso yesterday", "These are the latest conversations"}
           ] do
         script(%{"submit_candidates" => [{"submit_candidates", %{"candidates" => []}}]})
 
@@ -1658,13 +1663,13 @@ defmodule Sagents.Middleware.HistoryTest do
         assert_received {:model_call, "submit_candidates", messages, _tools}
         prompt = user_text(messages)
         assert prompt =~ heading
-        assert prompt =~ ~r/:\nNo conversation mentions: Daniel[.,]/
+        assert prompt =~ ~r/:\nNo conversation mentions: Contoso[.,]/
         stop_supervised!(:script)
       end
     end
 
     test "what a search reports is cleaned, and a malformed report is ignored", ctx do
-      terms = [" Daniel ", "daniel", 3, "", String.duplicate("x", 100)] ++ ~w(a b c d e f g h i)
+      terms = [" Contoso ", "contoso", 3, "", String.duplicate("x", 100)] ++ ~w(a b c d e f g h i)
 
       {[cleaned], _log} =
         answer_turns(
@@ -1675,9 +1680,9 @@ defmodule Sagents.Middleware.HistoryTest do
 
       [line, _cards] = String.split(cleaned, "\n", parts: 2)
       x60 = String.duplicate("x", 60)
-      assert line == "No conversation mentions: Daniel, #{x60}, a, b, c, d, e, f, g, h."
+      assert line == "No conversation mentions: Contoso, #{x60}, a, b, c, d, e, f, g, h."
 
-      for info <- [:nope, %{unmatched_terms: "Daniel"}, nil] do
+      for info <- [:nope, %{unmatched_terms: "Contoso"}, nil] do
         {[result], log} =
           answer_turns(
             ctx,
@@ -1694,7 +1699,7 @@ defmodule Sagents.Middleware.HistoryTest do
     test "a finder that gives up says which words no conversation mentions", ctx do
       script(%{
         "submit_candidates" =>
-          List.duplicate({"search_conversations", %{"query" => "Daniel murderer"}}, 30)
+          List.duplicate({"search_conversations", %{"query" => "Contoso firewall"}}, 30)
       })
 
       capture_log(fn ->
@@ -1702,18 +1707,18 @@ defmodule Sagents.Middleware.HistoryTest do
                  run_result(
                    init!(ctx),
                    "resume_work",
-                   %{"description" => "Daniel upgrade"},
+                   %{"description" => "Contoso upgrade"},
                    context(ctx, scope([macos(), wifi()], %{report_unmatched: true}))
                  )
 
         text = ContentPart.content_to_string(result.content)
-        assert text =~ ~r/^No past conversation mentions: Daniel, murderer\. /
+        assert text =~ ~r/^No past conversation mentions: Contoso, firewall\. /
         assert text =~ "found for the description's other words"
         assert text =~ "ask whether one of them is the work"
 
         # Still the near misses, for the user to see.
         assert %{outcome: :candidates, fallback: :search} = result.processed_content
-        assert result.processed_content.unmatched_terms == ["Daniel", "murderer"]
+        assert result.processed_content.unmatched_terms == ["Contoso", "firewall"]
         assert result.processed_content.conversation_ids == ["c-macos", "c-wifi"]
         refute Map.has_key?(result.display_data, :unmatched_terms)
       end)
@@ -1743,8 +1748,8 @@ defmodule Sagents.Middleware.HistoryTest do
       script(%{
         "submit_answer" =>
           [
-            {"search_conversations", %{"query" => "Daniel upgrade"}},
-            {"search_conversations", %{"query" => "murderer upgrade"}}
+            {"search_conversations", %{"query" => "Contoso upgrade"}},
+            {"search_conversations", %{"query" => "firewall upgrade"}}
           ] ++ List.duplicate({"search_conversations", %{"query" => "upgrade"}}, 30)
       })
 
@@ -1753,19 +1758,19 @@ defmodule Sagents.Middleware.HistoryTest do
                  run(
                    init!(ctx),
                    "ask_history",
-                   %{"question" => "Daniel?"},
+                   %{"question" => "Contoso?"},
                    context(ctx, scope([macos()], %{report_unmatched: true}))
                  )
 
         assert reason =~ "took too long"
-        assert reason =~ "No past conversation mentions: Daniel, murderer. Reason: "
+        assert reason =~ "No past conversation mentions: Contoso, firewall. Reason: "
       end)
     end
 
     test "nothing found names the words", ctx do
       script(%{
         "submit_answer" => [
-          {"search_conversations", %{"query" => "Daniel murderer"}},
+          {"search_conversations", %{"query" => "Contoso firewall"}},
           {"submit_answer", %{"found" => false}}
         ]
       })
@@ -1774,12 +1779,12 @@ defmodule Sagents.Middleware.HistoryTest do
                run(
                  init!(ctx),
                  "ask_history",
-                 %{"question" => "Daniel?"},
+                 %{"question" => "Contoso?"},
                  context(ctx, scope([macos()], %{report_unmatched: true}))
                )
 
-      assert text =~ "No past conversation mentions: Daniel, murderer. Say so"
-      assert result.unmatched_terms == ["Daniel", "murderer"]
+      assert text =~ "No past conversation mentions: Contoso, firewall. Say so"
+      assert result.unmatched_terms == ["Contoso", "firewall"]
     end
 
     test "a failed search names no words", ctx do
@@ -1790,7 +1795,7 @@ defmodule Sagents.Middleware.HistoryTest do
                  run(
                    init!(ctx),
                    "resume_work",
-                   %{"description" => "Daniel"},
+                   %{"description" => "Contoso"},
                    context(ctx, scope([macos()], %{report_unmatched: true, fail: [:search]}))
                  )
 

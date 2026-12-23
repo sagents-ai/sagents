@@ -439,9 +439,9 @@ Options: `:since`, `:limit` (default 8), `:fragments_per_conversation` (default 
 Because any word matches, a search nearly always finds something. `unmatched_search_terms/3` takes the same query and options and returns the words that no conversation the search could return contains, such as a name the user gave that appears nowhere:
 
 ```elixir
-# No conversation mentions Daniel or a murderer; one is about a detective.
-MyApp.Conversations.unmatched_search_terms(scope, "the detective Daniel and the murderer")
-# ["Daniel", "murderer"]
+# Conversations mention a migration, but none mentions Contoso or a firewall.
+MyApp.Conversations.unmatched_search_terms(scope, "the Contoso firewall migration")
+# ["Contoso", "firewall"]
 ```
 
 It checks every searchable conversation, not only those within `:limit`, with one more query on the same index. Words the search ignores, such as "the", are never returned. The generated `ConversationSearch` module passes them to the History middleware, whose sub-agents then stop looking for a name that is mentioned nowhere.

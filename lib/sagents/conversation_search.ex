@@ -177,7 +177,7 @@ defmodule Sagents.ConversationSearch do
   A search that matches any of the words nearly always finds something, so a
   model can't tell from the hits alone that a name the user gave appears
   nowhere. Return `{:ok, hits, %{unmatched_terms: words}}` to tell it. Each word
-  is a word of `query` as it was written, such as `"Daniel"`, that no
+  is a word of `query` as it was written, such as `"Contoso"`, that no
   conversation the search may return contains: the same scope, `:since` and
   `:exclude_conversation_ids`, and not only the hits within `:limit`. The search
   decides what a word is, and whether stemming or a quoted phrase makes one.
