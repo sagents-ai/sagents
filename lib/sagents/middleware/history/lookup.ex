@@ -38,6 +38,9 @@ defmodule Sagents.Middleware.History.Lookup do
   @card_entries 30
   # An activity line is cut to this many characters.
   @activity_chars 200
+  # Unmatched words kept from one search, and their length.
+  @unmatched_limit 10
+  @unmatched_chars 60
 
   @doc """
   Runs `fun` with a new lookup, which is gone when it returns.
@@ -54,9 +57,11 @@ defmodule Sagents.Middleware.History.Lookup do
   end
 
   @doc """
-  Searches, and returns a card for each conversation found.
+  Searches, and returns a card for each conversation found, with the words of
+  the query that the search module says no conversation contains. The words are
+  `[]` when it says nothing about them.
   """
-  @spec search(t(), String.t()) :: {:ok, [map()]} | {:error, :failed}
+  @spec search(t(), String.t()) :: {:ok, [map()], [String.t()]} | {:error, :failed}
   def search(%__MODULE__{} = lookup, query) do
     excluded = if lookup.current_id, do: [lookup.current_id], else: []
 
@@ -67,7 +72,10 @@ defmodule Sagents.Middleware.History.Lookup do
       exclude_conversation_ids: excluded
     ]
 
-    with {:ok, hits} <- call(lookup, :search, [lookup.scope, query, opts]) do
+    with {:ok, {hits, info}} <- call(lookup, :search, [lookup.scope, query, opts]) do
+      unmatched = unmatched(info)
+      record_unmatched(lookup, unmatched)
+
       hits =
         hits
         |> reject_current(lookup)
@@ -77,8 +85,43 @@ defmodule Sagents.Middleware.History.Lookup do
         end)
 
       Enum.each(hits, &record_conversation(lookup, &1))
-      {:ok, Enum.map(hits, &card(lookup, &1, &1.fragments))}
+      {:ok, Enum.map(hits, &card(lookup, &1, &1.fragments)), unmatched}
     end
+  end
+
+  @doc """
+  Every word that a search of this lookup said no conversation contains, in
+  the order first reported. Whether a word matches depends on the conversations
+  searched, not on the query, so a word reported once holds for the whole call.
+  """
+  @spec unmatched_terms(t()) :: [String.t()]
+  def unmatched_terms(lookup) do
+    case fetch(lookup, :unmatched_terms, nil) do
+      {:ok, terms} -> terms
+      {:error, nil} -> []
+    end
+  end
+
+  # The words of a search's `search_info`, as a model is shown them. Anything
+  # malformed is no information: the hits are still good.
+  defp unmatched(%{unmatched_terms: terms}) when is_list(terms) do
+    terms
+    |> Enum.filter(&is_binary/1)
+    |> Enum.map(&(&1 |> String.trim() |> String.slice(0, @unmatched_chars)))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq_by(&String.downcase/1)
+    |> Enum.take(@unmatched_limit)
+  end
+
+  defp unmatched(_info), do: []
+
+  defp record_unmatched(_lookup, []), do: :ok
+
+  defp record_unmatched(lookup, terms) do
+    known = unmatched_terms(lookup)
+    seen = MapSet.new(known, &String.downcase/1)
+    new = Enum.reject(terms, &MapSet.member?(seen, String.downcase(&1)))
+    :ets.insert(lookup.table, {:unmatched_terms, known ++ new})
   end
 
   @doc """
@@ -294,7 +337,7 @@ defmodule Sagents.Middleware.History.Lookup do
   # the models only as "it failed". `track?` is false for the reads that build
   # cards: a card without messages is still a result.
   defp call(%__MODULE__{search: search, table: table}, function, args, track? \\ true) do
-    case apply_search(search, function, args) do
+    case search |> apply_search(function, args) |> with_info(function) do
       {:ok, result} ->
         if track?, do: :ets.delete(table, :failed)
         {:ok, result}
@@ -383,6 +426,13 @@ defmodule Sagents.Middleware.History.Lookup do
   end
 
   defp present_text(_other), do: nil
+
+  # A search gives `{hits, info}`, with `%{}` for a module that returns only its
+  # hits. Only `c:Sagents.ConversationSearch.search/3` may return a third
+  # element.
+  defp with_info({:ok, hits}, :search), do: {:ok, {hits, %{}}}
+  defp with_info({:ok, hits, info}, :search), do: {:ok, {hits, info}}
+  defp with_info(result, _function), do: result
 
   defp apply_search(search, function, args) do
     apply(search, function, args)

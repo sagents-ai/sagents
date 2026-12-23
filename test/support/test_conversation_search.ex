@@ -9,7 +9,9 @@ defmodule Sagents.TestingHelpers.TestConversationSearch do
         conversations: [%{conversation_id: _, title: _, last_message_at: _, entries: [...]}],
         fail: [:search],          # callbacks that return an error
         raise: [:search],         # callbacks that raise
-        report: :tenant           # sends {:process_value, Process.get(:tenant)}
+        report: :tenant,          # sends {:process_value, Process.get(:tenant)}
+        report_unmatched: true,   # search returns the words no conversation has
+        unmatched_info: term      # search returns this as its search_info
       }
 
   A conversation matches a query when one of its messages has a word of the
@@ -23,10 +25,10 @@ defmodule Sagents.TestingHelpers.TestConversationSearch do
   def search(scope, query, opts) do
     with :ok <- called(scope, :search, [query, opts]) do
       words = query |> String.downcase() |> String.split()
+      searchable = searchable(scope, opts)
 
       hits =
-        for conversation <- recent(scope, opts),
-            conversation.conversation_id not in Keyword.get(opts, :exclude_conversation_ids, []),
+        for conversation <- searchable,
             matches =
               Enum.filter(
                 conversation.entries,
@@ -36,8 +38,37 @@ defmodule Sagents.TestingHelpers.TestConversationSearch do
           conversation |> Map.delete(:entries) |> Map.merge(%{fragments: matches, score: 1.0})
         end
 
-      {:ok, Enum.take(hits, opts[:limit])}
+      hits = Enum.take(hits, opts[:limit])
+
+      cond do
+        Map.has_key?(scope, :unmatched_info) ->
+          {:ok, hits, scope.unmatched_info}
+
+        scope[:report_unmatched] ->
+          {:ok, hits, %{unmatched_terms: unmatched(query, searchable)}}
+
+        true ->
+          {:ok, hits}
+      end
     end
+  end
+
+  # The words of the query, as written, that no searchable message contains.
+  defp unmatched(query, searchable) do
+    entries =
+      for conversation <- searchable,
+          entry <- conversation.entries,
+          entry.role in [:user, :assistant],
+          do: entry
+
+    query
+    |> String.split()
+    |> Enum.reject(fn word -> Enum.any?(entries, &matches?(&1, [String.downcase(word)])) end)
+  end
+
+  defp searchable(scope, opts) do
+    excluded = Keyword.get(opts, :exclude_conversation_ids, [])
+    scope |> recent(opts) |> Enum.reject(&(&1.conversation_id in excluded))
   end
 
   @impl true

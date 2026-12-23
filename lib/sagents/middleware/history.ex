@@ -532,7 +532,7 @@ defmodule Sagents.Middleware.History do
 
   defp find(lookup, description, context, config) do
     case first_look(lookup, description) do
-      {:ok, {_source, []}} ->
+      {:ok, {_source, [], _unmatched}} ->
         nothing_found(lookup, config)
 
       {:ok, first_results} ->
@@ -550,14 +550,18 @@ defmodule Sagents.Middleware.History do
 
   # What the finder starts from. A description with no searchable words in it,
   # such as "what we did yesterday", falls back to the latest conversations. With
-  # neither there is no history, and nothing for a model to do.
+  # neither there is no history, and nothing for a model to do. The words the
+  # search says no conversation contains go with either.
   defp first_look(lookup, description) do
-    with {:ok, []} <- Lookup.search(lookup, description),
-         {:ok, recent} <- Lookup.list_recent(lookup) do
-      {:ok, {:recent, recent}}
-    else
-      {:ok, hits} -> {:ok, {:search, hits}}
-      error -> error
+    case Lookup.search(lookup, description) do
+      {:ok, [], unmatched} ->
+        with {:ok, recent} <- Lookup.list_recent(lookup), do: {:ok, {:recent, recent, unmatched}}
+
+      {:ok, hits, unmatched} ->
+        {:ok, {:search, hits, unmatched}}
+
+      error ->
+        error
     end
   end
 
@@ -755,7 +759,7 @@ defmodule Sagents.Middleware.History do
   # conversations, and they are the likeliest answer. The user picks from them.
   # These come from the first look, which worked, so they are returned even if
   # a later search of the finder's failed.
-  defp not_compared({source, cards}, lookup, reason_text) do
+  defp not_compared({source, cards, _unmatched}, lookup, reason_text) do
     {found, reason} =
       case source do
         :search ->

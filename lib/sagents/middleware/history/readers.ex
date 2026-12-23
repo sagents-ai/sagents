@@ -160,9 +160,9 @@ defmodule Sagents.Middleware.History.Readers do
     """)
   end
 
-  @spec find(map(), map(), Lookup.t(), String.t(), {:search | :recent, [map()]}) ::
+  @spec find(map(), map(), Lookup.t(), String.t(), {:search | :recent, [map()], [String.t()]}) ::
           {:ok, [map()]} | failure() | {:interrupt, String.t(), map()}
-  def find(subagents, context, lookup, description, {source, conversations}) do
+  def find(subagents, context, lookup, description, {source, conversations, unmatched}) do
     heading =
       case source do
         :search ->
@@ -179,7 +179,7 @@ defmodule Sagents.Middleware.History.Readers do
     #{description}
 
     #{heading}:
-    #{encode(conversations)}
+    #{unmatched_line(unmatched)}#{encode(conversations)}
     """)
   end
 
@@ -314,6 +314,11 @@ defmodule Sagents.Middleware.History.Readers do
     searches with the question's names and subject, one of them in other words, find no \
     conversation about them, nothing answers the question.
 
+    A search result can say that no conversation mentions some words. When it names a \
+    name from the question, try at most one other spelling or wording of it. If that \
+    finds none either, submit `found: false`. Don't read a conversation to look for a \
+    word that no conversation mentions.
+
     Answer only from what you read. When conversations disagree, the later one counts; \
     say so. If you found nothing that answers the question, submit `found: false`. \
     That is a good answer, and a guess is not.
@@ -349,6 +354,11 @@ defmodule Sagents.Middleware.History.Readers do
     three searches with the description's names and subject, one of them in other words, \
     find no conversation about them, the work is not in the past conversations: submit \
     an empty list.
+
+    A search result can say that no conversation mentions some words. When it names a \
+    name from the description, try at most one other spelling or wording of it. If that \
+    finds none either, submit an empty list. Don't read a conversation to look for a \
+    word that no conversation mentions.
 
     If several conversations fit and their cards don't tell you which the user means, \
     that is the answer: submit them, each `medium`. The user will choose. Don't read \
@@ -415,7 +425,7 @@ defmodule Sagents.Middleware.History.Readers do
       async: true,
       function: fn args, %{@lookup_key => lookup} ->
         with {:ok, query} <- text(args, "query") do
-          lookup |> Lookup.search(query) |> conversations_result()
+          lookup |> Lookup.search(query) |> search_result()
         end
       end
     })
@@ -432,6 +442,22 @@ defmodule Sagents.Middleware.History.Readers do
       end
     })
   end
+
+  # A search also says which words no conversation contains, so a model can tell
+  # "this name appears nowhere" from "I haven't found the right words yet".
+  defp search_result({:ok, [], unmatched}),
+    do: {:ok, String.trim_trailing("No conversations found.\n" <> unmatched_line(unmatched))}
+
+  defp search_result({:ok, cards, unmatched}),
+    do: {:ok, unmatched_line(unmatched) <> encode(cards)}
+
+  defp search_result(error), do: conversations_result(error)
+
+  # A line of its own, ending in a newline, or nothing.
+  defp unmatched_line([]), do: ""
+
+  defp unmatched_line(unmatched),
+    do: "No conversation mentions: #{Enum.join(unmatched, ", ")}.\n"
 
   defp conversations_result({:ok, []}), do: {:ok, "No conversations found."}
 
