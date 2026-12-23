@@ -60,7 +60,9 @@ defmodule Sagents.ConversationSearch do
 
         @impl true
         def search(scope, query, opts) do
-          {:ok, MyApp.Conversations.search_conversations(scope, query, opts)}
+          hits = MyApp.Conversations.search_conversations(scope, query, opts)
+          unmatched = MyApp.Conversations.unmatched_search_terms(scope, query, opts)
+          {:ok, hits, %{unmatched_terms: unmatched}}
         end
 
         # list_recent/2 and read_conversation/3 ...
@@ -91,6 +93,16 @@ defmodule Sagents.ConversationSearch do
           required(:last_message_at) => DateTime.t(),
           required(:fragments) => [fragment()],
           optional(:score) => number(),
+          optional(atom()) => term()
+        }
+
+  @typedoc """
+  What a search knows besides its hits. `unmatched_terms` are the words of the
+  query that no conversation the search could return contains. See
+  `c:search/3`.
+  """
+  @type search_info :: %{
+          optional(:unmatched_terms) => [String.t()],
           optional(atom()) => term()
         }
 
@@ -160,6 +172,21 @@ defmodule Sagents.ConversationSearch do
   `query` is free text: a few words, a whole sentence, or alternatives separated
   by `|`.
 
+  ## Words that match nothing
+
+  A search that matches any of the words nearly always finds something, so a
+  model can't tell from the hits alone that a name the user gave appears
+  nowhere. Return `{:ok, hits, %{unmatched_terms: words}}` to tell it. Each word
+  is a word of `query` as it was written, such as `"Contoso"`, that no
+  conversation the search may return contains: the same scope, `:since` and
+  `:exclude_conversation_ids`, and not only the hits within `:limit`. The search
+  decides what a word is, and whether stemming or a quoted phrase makes one.
+
+  Leaving a word out is always safe, and so is returning `{:ok, hits}`. Reporting
+  a word that does match is not: the model is told that no conversation mentions
+  it. Leave out a word the search can't match at all, such as a stop word that
+  full-text search drops.
+
   ## Options
 
     * `:since` - A `DateTime`. Leave out conversations whose latest message is
@@ -169,7 +196,7 @@ defmodule Sagents.ConversationSearch do
     * `:exclude_conversation_ids` - Conversations to leave out
   """
   @callback search(scope :: term() | nil, query :: String.t(), opts :: keyword()) ::
-              {:ok, [hit()]} | {:error, term()}
+              {:ok, [hit()]} | {:ok, [hit()], search_info()} | {:error, term()}
 
   @doc """
   Lists the latest conversations, most recent first.

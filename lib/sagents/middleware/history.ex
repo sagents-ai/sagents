@@ -107,6 +107,13 @@ defmodule Sagents.Middleware.History do
   - `%{outcome: :not_found, conversation_ids: []}`, when a conversation named by
     its id does not exist or is not the user's
 
+  A `:nothing_found` result, and a `:candidates` result with a `fallback`, also
+  have `unmatched_terms: [...]` when the searches reported words of the request
+  that no conversation contains (see `c:Sagents.ConversationSearch.search/3`).
+  The text names them too, so the main agent can tell the user that a name
+  appears nowhere instead of searching again. A search module that does not
+  report them gives neither.
+
   A brief is a map with `:conversation_id`, `:title`, `:last_message_at`,
   `:goal`, `:done`, `:decisions`, `:open_items`, `:suggested_next_step` and
   `:entity_refs`. `:done`, `:decisions` and `:open_items` are lists of strings.
@@ -532,7 +539,7 @@ defmodule Sagents.Middleware.History do
 
   defp find(lookup, description, context, config) do
     case first_look(lookup, description) do
-      {:ok, {_source, []}} ->
+      {:ok, {_source, [], _unmatched}} ->
         nothing_found(lookup, config)
 
       {:ok, first_results} ->
@@ -550,14 +557,18 @@ defmodule Sagents.Middleware.History do
 
   # What the finder starts from. A description with no searchable words in it,
   # such as "what we did yesterday", falls back to the latest conversations. With
-  # neither there is no history, and nothing for a model to do.
+  # neither there is no history, and nothing for a model to do. The words the
+  # search says no conversation contains go with either.
   defp first_look(lookup, description) do
-    with {:ok, []} <- Lookup.search(lookup, description),
-         {:ok, recent} <- Lookup.list_recent(lookup) do
-      {:ok, {:recent, recent}}
-    else
-      {:ok, hits} -> {:ok, {:search, hits}}
-      error -> error
+    case Lookup.search(lookup, description) do
+      {:ok, [], unmatched} ->
+        with {:ok, recent} <- Lookup.list_recent(lookup), do: {:ok, {:recent, recent, unmatched}}
+
+      {:ok, hits, unmatched} ->
+        {:ok, {:search, hits, unmatched}}
+
+      error ->
+        error
     end
   end
 
@@ -638,16 +649,18 @@ defmodule Sagents.Middleware.History do
   # was failing could not search, which is what the main agent needs to know.
   defp failed({:interrupt, message, data}, _lookup), do: {:interrupt, message, data}
 
+  # A sub-agent that gave up may still have learned that a name appears nowhere,
+  # which the main agent can tell the user instead of searching again.
   defp failed({:error, :out_of_turns, reason}, lookup) do
     if Lookup.failed?(lookup),
       do: search_failed(lookup),
-      else: {:error, "#{@out_of_turns} Reason: #{reason}"}
+      else: {:error, "#{@out_of_turns} #{mentions(lookup)}Reason: #{reason}"}
   end
 
   defp failed({:error, :failed, reason}, lookup) do
     if Lookup.failed?(lookup),
       do: search_failed(lookup),
-      else: {:error, "#{@failed} Reason: #{reason}"}
+      else: {:error, "#{@failed} #{mentions(lookup)}Reason: #{reason}"}
   end
 
   defp failed({:error, _failed}, lookup), do: search_failed(lookup)
@@ -667,8 +680,25 @@ defmodule Sagents.Middleware.History do
       period = if config.max_age_days, do: " in the last #{config.max_age_days} days", else: ""
 
       {:ok,
-       "Nothing related was found in the user's past conversations#{period}. Say so, and ask " <>
-         "for the details you need.", %{outcome: :nothing_found, conversation_ids: []}}
+       "Nothing related was found in the user's past conversations#{period}. " <>
+         "#{mentions(lookup)}Say so, and ask for the details you need.",
+       with_unmatched(%{outcome: :nothing_found, conversation_ids: []}, lookup)}
+    end
+  end
+
+  # The words that the searches of this call said no conversation contains, as a
+  # sentence for the main agent, or nothing.
+  defp mentions(lookup) do
+    case Lookup.unmatched_terms(lookup) do
+      [] -> ""
+      terms -> "No past conversation mentions: #{Enum.join(terms, ", ")}. "
+    end
+  end
+
+  defp with_unmatched(processed, lookup) do
+    case Lookup.unmatched_terms(lookup) do
+      [] -> processed
+      terms -> Map.put(processed, :unmatched_terms, terms)
     end
   end
 
@@ -755,17 +785,31 @@ defmodule Sagents.Middleware.History do
   # conversations, and they are the likeliest answer. The user picks from them.
   # These come from the first look, which worked, so they are returned even if
   # a later search of the finder's failed.
-  defp not_compared({source, cards}, lookup, reason_text) do
+  # When some words of the description are in no conversation, what the search
+  # found matched only the others, and may well not be the work: the main agent
+  # is told so, and the user still sees the near misses.
+  defp not_compared({source, cards, _unmatched}, lookup, reason_text) do
+    mentions = mentions(lookup)
+
     {found, reason} =
-      case source do
-        :search ->
+      case {source, mentions} do
+        {:search, ""} ->
           {"These are what the search found, best match first.",
            "Found by the search; not compared."}
 
-        :recent ->
+        {:search, _mentions} ->
+          {"These are what the search found for the description's other words, best " <>
+             "match first, and none may be the work.", "Found by the search; not compared."}
+
+        {:recent, _mentions} ->
           {"The search found nothing, and these are the latest conversations.",
            "One of the latest conversations; not compared."}
       end
+
+    ask =
+      if mentions == "",
+        do: "ask which one they mean",
+        else: "ask whether one of them is the work"
 
     candidates =
       for card <- Enum.take(cards, @fallback_candidates),
@@ -773,16 +817,19 @@ defmodule Sagents.Middleware.History do
           do: Map.merge(conversation, %{confidence: :low, reason: reason})
 
     {:ok,
-     "Past conversations could not be compared in time to pick one. #{found} " <>
-       "#{@record_note} Name them to the user by title and date, and ask which one they " <>
-       "mean. Then call `resume_work` again with its `conversation_id`. Reason: " <>
+     "#{mentions}Past conversations could not be compared in time to pick one. #{found} " <>
+       "#{@record_note} Name them to the user by title and date, and #{ask}. Then call " <>
+       "`resume_work` again with its `conversation_id`. Reason: " <>
        reason_text <> "\n\n" <> encode(Enum.map(candidates, &present/1)),
-     %{
-       outcome: :candidates,
-       conversation_ids: Enum.map(candidates, & &1.conversation_id),
-       candidates: candidates,
-       fallback: source
-     }}
+     with_unmatched(
+       %{
+         outcome: :candidates,
+         conversation_ids: Enum.map(candidates, & &1.conversation_id),
+         candidates: candidates,
+         fallback: source
+       },
+       lookup
+     )}
   end
 
   defp candidates_result(candidates) do

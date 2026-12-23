@@ -219,6 +219,7 @@ defmodule MyApp.Conversations do
   def delete_conversation(scope, id)
   def list_conversations(scope, opts \\ [])   # newest last_message_at first
   def search_conversations(scope, query, opts \\ [])   # ranked excerpts, by conversation
+  def unmatched_search_terms(scope, query, opts \\ [])   # words no conversation has
 
   # Agent state
   def save_agent_state(scope, conversation_id, state)
@@ -434,6 +435,16 @@ A conversation matches when it has any word of the query. Having more of the wor
 Every search goes through the private `searchable_query/1` filter, which keeps every conversation in the scope. Customize it to leave some out of search, such as archived ones. `list_conversations/2` and `get_conversation/3` apply it when given `searchable: true`, as the generated `ConversationSearch` module does, so a conversation that search hides can't be read by its id either.
 
 Options: `:since`, `:limit` (default 8), `:fragments_per_conversation` (default 3) and `:exclude_conversation_ids`.
+
+Because any word matches, a search nearly always finds something. `unmatched_search_terms/3` takes the same query and options and returns the words that no conversation the search could return contains, such as a name the user gave that appears nowhere:
+
+```elixir
+# Conversations mention a migration, but none mentions Contoso or a firewall.
+MyApp.Conversations.unmatched_search_terms(scope, "the Contoso firewall migration")
+# ["Contoso", "firewall"]
+```
+
+It checks every searchable conversation, not only those within `:limit`, with one more query on the same index. Words the search ignores, such as "the", are never returned. The generated `ConversationSearch` module passes them to the History middleware, whose sub-agents then stop looking for a name that is mentioned nowhere.
 
 To let an agent use these results, see [Conversation History](history.md).
 

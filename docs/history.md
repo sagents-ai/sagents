@@ -44,7 +44,7 @@ The sub-agents run under the main agent's supervisor. Cancelling the run stops t
 
 The agent needs a `:scope`. It is given to every function of the search module, and decides which conversations the agent can see. See [State Persistence](persistence.md#scope-pattern).
 
-An app generated before this module existed needs the search index and `search_conversations/3` (see [Searching Conversations](persistence.md#searching-conversations)), the `ConversationSearch` module, and these parts of the generated context: the `:since` and `:searchable` options of `list_conversations/2`, the `:searchable` option of `get_conversation/3`, the `searchable_query/1` filter, and `from: :start` in `load_display_messages_page/3`. Copy the code from the templates in `deps/sagents/priv/templates`.
+An app generated before this module existed needs the search index and `search_conversations/3` (see [Searching Conversations](persistence.md#searching-conversations)), the `ConversationSearch` module, and these parts of the generated context: the `:since` and `:searchable` options of `list_conversations/2`, the `:searchable` option of `get_conversation/3`, the `searchable_query/1` filter, `unmatched_search_terms/3`, and `from: :start` in `load_display_messages_page/3`. Copy the code from the templates in `deps/sagents/priv/templates`.
 
 ### Options
 
@@ -261,6 +261,8 @@ end
 ```
 
 Return the same shape as `search_conversations/3`, and apply every option: `:since`, `:limit`, `:fragments_per_conversation` and `:exclude_conversation_ids`.
+
+A search can also say which words of the query no conversation contains, by returning `{:ok, hits, %{unmatched_terms: words}}`. A search that matches any of the words nearly always finds something, so without it a sub-agent can't tell that a name the user gave appears nowhere, and keeps trying other words until it runs out of turns. With it, the sub-agents are told "No conversation mentions: ...", stop after one other spelling, and the main agent is told the words. Report only words that match nothing in the scope, `:since` and exclusions; leaving a word out is always safe. An embedding search usually can't say, and returns `{:ok, hits}`. See `c:Sagents.ConversationSearch.search/3`.
 
 In `read_conversation/3` a language model can choose the `conversation_id`. Check that it belongs to the scope, with the same filters as `search/3`, and return `{:error, :not_found}` when it doesn't. It reads from the end, or from the start with `from: :start`, and returns tool calls as activity entries and `resume_work` results as resumed entries. See `Sagents.ConversationSearch`.
 

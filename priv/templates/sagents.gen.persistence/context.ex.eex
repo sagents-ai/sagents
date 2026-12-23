@@ -985,16 +985,99 @@ defmodule <%= @context_module %> do
     end
   end
 
+  @doc """
+  The words of `query` that no conversation `search_conversations/3` could
+  return contains, with the same options, in the order they are written.
+
+  A search that matches any of the words nearly always finds something, so the
+  History middleware's sub-agents use this to tell "this name appears nowhere"
+  from "the right words have not been tried yet". A phrase in double quotes is
+  one word, returned without its quotes. Words that full-text search drops, such
+  as "the", are never returned: they can't match anything.
+
+  It looks at every conversation the search could return, not only those within
+  `:limit`, so it is one more query for each search. Each word is checked with
+  the search's own index.
+  """
+  @spec unmatched_search_terms(Scope.t(), String.t(), keyword()) :: [String.t()]
+  def unmatched_search_terms(%Scope{} = scope, query, opts \\ []) when is_binary(query) do
+    case query |> search_words() |> Enum.uniq() do
+      [] ->
+        []
+
+      words ->
+        since = Keyword.get(opts, :since)
+        excluded = Keyword.get(opts, :exclude_conversation_ids, [])
+
+        unmatched =
+          from(w in fragment("SELECT unnest(?::text[]) AS word", ^words),
+            as: :word,
+            # A word full-text search drops gives an empty query, which matches
+            # nothing. It was never searched, so it is not "unmatched".
+            where: fragment("numnode(websearch_to_tsquery('english', ?)) > 0", w.word),
+            where: not exists(subquery(rows_with_word(scope, since, excluded))),
+            where: not exists(subquery(titles_with_word(scope, since, excluded))),
+            select: w.word
+          )
+          |> Repo.all()
+          |> MapSet.new()
+
+        words
+        |> Enum.filter(&MapSet.member?(unmatched, &1))
+        |> Enum.map(&String.trim(&1, "\""))
+    end
+  end
+
+  # The rows `matching_rows/4` would find for the word `:word` of the parent
+  # query, with the same conditions.
+  defp rows_with_word(scope, since, excluded) do
+    from(m in DisplayMessage,
+      join: c in Conversation,
+      on: m.conversation_id == c.id,
+      as: :conversation,
+      where: m.content_type == "text" and m.message_type in ["user", "assistant"],
+      where:
+        fragment(
+          "? @@ websearch_to_tsquery('english', ?)",
+          search_vector(m),
+          parent_as(:word).word
+        ),
+      where: fragment("?->>'utterance' IS DISTINCT FROM 'narration'", m.content),
+      select: 1
+    )
+    |> scope_conversation_query(scope)
+    |> search_filters(since, excluded)
+  end
+
+  # The titles `matching_titles/4` would find for the word `:word` of the parent
+  # query.
+  defp titles_with_word(scope, since, excluded) do
+    from(c in Conversation, as: :conversation)
+    |> scope_query(scope)
+    |> search_filters(since, excluded)
+    |> where(
+      [c],
+      fragment(
+        "to_tsvector('english'::regconfig, ?) @@ websearch_to_tsquery('english', ?)",
+        c.title,
+        parent_as(:word).word
+      )
+    )
+    |> select([c], 1)
+  end
+
   # Turns free text into a query that matches any of its words.
   # `websearch_to_tsquery` requires every word unless they are joined by `or`.
-  defp search_terms(query) do
+  defp search_terms(query), do: query |> search_words() |> Enum.join(" or ")
+
+  # The words of free text: each word, or a phrase in double quotes.
+  defp search_words(query) do
     ~r/"[^"]+"|[^\s|"]+/u
     |> Regex.scan(query)
     |> List.flatten()
     # A leading "-" means "not" to websearch_to_tsquery.
     |> Enum.map(&String.trim_leading(&1, "-"))
     |> Enum.reject(&(&1 == "" or String.downcase(&1) == "or"))
-    |> Enum.join(" or ")
   end
 
   # `ts_rank` rather than `ts_rank_cd`: in an any-word query, `ts_rank_cd` adds

@@ -1114,6 +1114,21 @@ defmodule Sagents.Middleware.HistoryTest do
       instructions = text(system)
       assert instructions =~ "You have 15 turns. Submit before you run out"
       assert instructions =~ "that is the answer: submit them, each `medium`"
+      assert instructions =~ "only if it is about the names or the specific subject"
+      assert instructions =~ "the work is not in the past conversations: submit an empty list"
+    end
+
+    test "the answerer is told its turns, and when nothing answers the question", ctx do
+      script(%{"submit_answer" => [{"submit_answer", %{"found" => false}}]})
+
+      run(init!(ctx), "ask_history", %{"question" => "wifi?"}, context(ctx, scope([wifi()])))
+
+      assert_received {:model_call, "submit_answer", [system | _rest], _tools}
+      instructions = text(system)
+      assert instructions =~ "You have 15 turns. Submit before you run out"
+      assert instructions =~ "only if it is about the names or the specific subject"
+      assert instructions =~ "find no conversation about them, nothing answers the question"
+      assert instructions =~ "submit `found: false`"
     end
   end
 
@@ -1562,6 +1577,253 @@ defmodule Sagents.Middleware.HistoryTest do
       message = text(History.resume_message(42, title: " ", instructions: "\n"))
       assert message =~ "an earlier conversation of mine"
       assert message =~ "ask me what to do next"
+    end
+  end
+
+  describe "words that match nothing" do
+    # The answerer runs `turns` and then submits; its last model call has every
+    # tool result.
+    defp answer_turns(ctx, turns, scope) do
+      script(%{"submit_answer" => turns ++ [{"submit_answer", %{"found" => false}}]})
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _text, %{outcome: :nothing_found}} =
+                   run(
+                     init!(ctx),
+                     "ask_history",
+                     %{"question" => "Contoso?"},
+                     context(ctx, scope)
+                   )
+        end)
+
+      stop_supervised!(:script)
+      calls = for {:model_call, "submit_answer", messages, _tools} <- flush(), do: messages
+      {calls |> List.last() |> tool_results() |> Enum.map(&text/1), log}
+    end
+
+    test "a search that reports them is not a failure", ctx do
+      {[result], log} =
+        answer_turns(
+          ctx,
+          [{"search_conversations", %{"query" => "Contoso upgrade"}}],
+          scope([macos()], %{report_unmatched: true})
+        )
+
+      refute log =~ "failed"
+      assert result =~ "c-macos"
+    end
+
+    test "the search tool's result names them before the cards, and with none", ctx do
+      {[some, none, recent], _log} =
+        answer_turns(
+          ctx,
+          [
+            {"search_conversations", %{"query" => "Contoso upgrade"}},
+            {"search_conversations", %{"query" => "Contoso firewall"}},
+            {"list_recent_conversations", %{}}
+          ],
+          scope([macos()], %{report_unmatched: true})
+        )
+
+      assert ["No conversation mentions: Contoso.", cards] = String.split(some, "\n", parts: 2)
+      assert cards =~ "c-macos"
+
+      assert none == "No conversations found.\nNo conversation mentions: Contoso, firewall."
+
+      # Listing has no words to report on.
+      refute recent =~ "No conversation mentions"
+    end
+
+    test "a search that says nothing about them gives no line", ctx do
+      {[result], _log} =
+        answer_turns(
+          ctx,
+          [{"search_conversations", %{"query" => "Contoso upgrade"}}],
+          scope([macos()])
+        )
+
+      refute result =~ "No conversation mentions"
+    end
+
+    test "the finder's first results name them, from a search or the latest", ctx do
+      for {description, heading} <- [
+            {"Contoso upgrade", "A search for that description returned these"},
+            {"Contoso yesterday", "These are the latest conversations"}
+          ] do
+        script(%{"submit_candidates" => [{"submit_candidates", %{"candidates" => []}}]})
+
+        run(
+          init!(ctx),
+          "resume_work",
+          %{"description" => description},
+          context(ctx, scope([macos()], %{report_unmatched: true}))
+        )
+
+        assert_received {:model_call, "submit_candidates", messages, _tools}
+        prompt = user_text(messages)
+        assert prompt =~ heading
+        assert prompt =~ ~r/:\nNo conversation mentions: Contoso[.,]/
+        stop_supervised!(:script)
+      end
+    end
+
+    test "what a search reports is cleaned, and a malformed report is ignored", ctx do
+      terms = [" Contoso ", "contoso", 3, "", String.duplicate("x", 100)] ++ ~w(a b c d e f g h i)
+
+      {[cleaned], _log} =
+        answer_turns(
+          ctx,
+          [{"search_conversations", %{"query" => "upgrade"}}],
+          scope([macos()], %{unmatched_info: %{unmatched_terms: terms}})
+        )
+
+      [line, _cards] = String.split(cleaned, "\n", parts: 2)
+      x60 = String.duplicate("x", 60)
+      assert line == "No conversation mentions: Contoso, #{x60}, a, b, c, d, e, f, g, h."
+
+      for info <- [:nope, %{unmatched_terms: "Contoso"}, nil] do
+        {[result], log} =
+          answer_turns(
+            ctx,
+            [{"search_conversations", %{"query" => "upgrade"}}],
+            scope([macos()], %{unmatched_info: info})
+          )
+
+        refute log =~ "failed"
+        refute result =~ "No conversation mentions"
+        assert result =~ "c-macos"
+      end
+    end
+
+    test "a finder that gives up says which words no conversation mentions", ctx do
+      script(%{
+        "submit_candidates" =>
+          List.duplicate({"search_conversations", %{"query" => "Contoso firewall"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:ok, %ToolResult{} = result} =
+                 run_result(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "Contoso upgrade"},
+                   context(ctx, scope([macos(), wifi()], %{report_unmatched: true}))
+                 )
+
+        text = ContentPart.content_to_string(result.content)
+        assert text =~ ~r/^No past conversation mentions: Contoso, firewall\. /
+        assert text =~ "found for the description's other words"
+        assert text =~ "ask whether one of them is the work"
+
+        # Still the near misses, for the user to see.
+        assert %{outcome: :candidates, fallback: :search} = result.processed_content
+        assert result.processed_content.unmatched_terms == ["Contoso", "firewall"]
+        assert result.processed_content.conversation_ids == ["c-macos", "c-wifi"]
+        refute Map.has_key?(result.display_data, :unmatched_terms)
+      end)
+    end
+
+    test "a finder that gives up without reported words is as before", ctx do
+      script(%{
+        "submit_candidates" => List.duplicate({"search_conversations", %{"query" => "arc"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:ok, text, result} =
+                 run(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "upgrade"},
+                   context(ctx, scope([macos(), wifi()]))
+                 )
+
+        refute Map.has_key?(result, :unmatched_terms)
+        assert text =~ ~r/^Past conversations could not be compared/
+        assert text =~ "ask which one they mean"
+      end)
+    end
+
+    test "an answerer that gives up names every word the searches reported", ctx do
+      script(%{
+        "submit_answer" =>
+          [
+            {"search_conversations", %{"query" => "Contoso upgrade"}},
+            {"search_conversations", %{"query" => "firewall upgrade"}}
+          ] ++ List.duplicate({"search_conversations", %{"query" => "upgrade"}}, 30)
+      })
+
+      capture_log(fn ->
+        assert {:error, reason} =
+                 run(
+                   init!(ctx),
+                   "ask_history",
+                   %{"question" => "Contoso?"},
+                   context(ctx, scope([macos()], %{report_unmatched: true}))
+                 )
+
+        assert reason =~ "took too long"
+        assert reason =~ "No past conversation mentions: Contoso, firewall. Reason: "
+      end)
+    end
+
+    test "nothing found names the words", ctx do
+      script(%{
+        "submit_answer" => [
+          {"search_conversations", %{"query" => "Contoso firewall"}},
+          {"submit_answer", %{"found" => false}}
+        ]
+      })
+
+      assert {:ok, text, %{outcome: :nothing_found} = result} =
+               run(
+                 init!(ctx),
+                 "ask_history",
+                 %{"question" => "Contoso?"},
+                 context(ctx, scope([macos()], %{report_unmatched: true}))
+               )
+
+      assert text =~ "No past conversation mentions: Contoso, firewall. Say so"
+      assert result.unmatched_terms == ["Contoso", "firewall"]
+    end
+
+    test "a failed search names no words", ctx do
+      script(%{})
+
+      capture_log(fn ->
+        assert {:error, reason} =
+                 run(
+                   init!(ctx),
+                   "resume_work",
+                   %{"description" => "Contoso"},
+                   context(ctx, scope([macos()], %{report_unmatched: true, fail: [:search]}))
+                 )
+
+        assert reason =~ "could not be searched"
+        refute reason =~ "mentions"
+      end)
+    end
+
+    test "the sub-agents are told what to do when a name is mentioned nowhere", ctx do
+      script(%{"submit_answer" => [{"submit_answer", %{"found" => false}}]})
+      run(init!(ctx), "ask_history", %{"question" => "wifi?"}, context(ctx, scope([wifi()])))
+      stop_supervised!(:script)
+
+      script(%{"submit_candidates" => [{"submit_candidates", %{"candidates" => []}}]})
+      run(init!(ctx), "resume_work", %{"description" => "wifi"}, context(ctx, scope([wifi()])))
+
+      assert_received {:model_call, "submit_answer", [answerer | _rest], _tools}
+      assert_received {:model_call, "submit_candidates", [finder | _rest], _tools}
+
+      for {system, submit} <- [
+            {answerer, "submit `found: false`"},
+            {finder, "submit an empty list"}
+          ] do
+        instructions = text(system)
+        assert instructions =~ "try at most one other spelling or wording of it"
+        assert instructions =~ "If that finds none either, #{submit}"
+        assert instructions =~ "Don't read a conversation to look for a word"
+      end
     end
   end
 
