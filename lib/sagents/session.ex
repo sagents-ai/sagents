@@ -495,12 +495,20 @@ defmodule Sagents.Session do
         {:ok, :not_running}
 
       {:ok, _pid} ->
-        AgentServer.stop(agent_id)
-        {:ok, :stopped}
+        stop_server(agent_id)
 
       {:error, :registry_unavailable} = error ->
         error
     end
+  end
+
+  # A name can stay registered for a moment after its process has exited, so the
+  # agent found by the lookup may already be gone.
+  defp stop_server(agent_id) do
+    AgentServer.stop(agent_id)
+    {:ok, :stopped}
+  catch
+    :exit, {:noproc, _call} -> {:ok, :not_running}
   end
 
   @doc """

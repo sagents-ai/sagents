@@ -804,6 +804,18 @@ defmodule Sagents.SessionTest do
 
       assert {:ok, :stopped} = Session.stop(base_config(), 1)
     end
+
+    test "returns {:ok, :not_running} when the agent is gone by the time it is stopped" do
+      # A name can stay registered for a moment after its process has exited.
+      fake_pid = :erlang.list_to_pid(~c"<0.99999.0>")
+      stub(AgentServer, :fetch_pid, fn _agent_id -> {:ok, fake_pid} end)
+
+      stub(AgentServer, :stop, fn _agent_id ->
+        exit({:noproc, {GenServer, :stop, [fake_pid, :normal, :infinity]}})
+      end)
+
+      assert {:ok, :not_running} = Session.stop(base_config(), 1)
+    end
   end
 
   describe "running?/2" do

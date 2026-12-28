@@ -1620,6 +1620,9 @@ defmodule Sagents.AgentServer do
   what it finished by then. A turn that takes longer is ended, along with its
   sub-agents. To end the turn without the wait, call `cancel/1` first.
 
+  The agent's `Sagents.AgentSupervisor` is stopped too. Both are gone when this
+  returns, so the agent can be started again straight away.
+
   ## Examples
 
       :ok = AgentServer.stop("my-agent-1")
@@ -1627,7 +1630,45 @@ defmodule Sagents.AgentServer do
   @spec stop(String.t()) :: :ok
   def stop(agent_id) do
     ProcessRegistry.ensure_available!(:"AgentServer.stop/1")
-    GenServer.stop(get_name(agent_id))
+    server = get_name(agent_id)
+    supervisor = supervisor_of(agent_id, GenServer.whereis(server))
+
+    # The server goes first, so its sub-agents are still there while it waits for
+    # the turn. Its supervisor does not restart it after a `:normal` exit.
+    :ok = GenServer.stop(server)
+    stop_empty_supervisor(supervisor)
+  end
+
+  # The AgentSupervisor running `server`, or nil when it was started some other
+  # way. Its children are checked because, after a name conflict, the name can
+  # belong to another process tree. The server itself is not asked: it may be too
+  # busy to answer, and stopping it does not depend on that.
+  defp supervisor_of(agent_id, server) do
+    with {:ok, supervisor} <- AgentSupervisor.get_pid(agent_id),
+         children = Supervisor.which_children(supervisor),
+         true <- Enum.any?(children, fn {_id, pid, _type, _modules} -> pid == server end) do
+      supervisor
+    else
+      _not_found_or_not_its_supervisor -> nil
+    end
+  catch
+    :exit, _reason -> nil
+  end
+
+  # A supervisor without its AgentServer still holds the agent's name, which
+  # blocks the next start, and Horde would start the agent again on another node
+  # when this one leaves. The reason is `:normal` so that a process linked to the
+  # supervisor is not taken down with it.
+  defp stop_empty_supervisor(nil), do: :ok
+
+  defp stop_empty_supervisor(supervisor) do
+    Supervisor.stop(supervisor, :normal)
+  catch
+    # Something else stopped it first.
+    :exit, :noproc -> :ok
+    :exit, {:noproc, _call} -> :ok
+    :exit, {:normal, _call} -> :ok
+    :exit, {:shutdown, _call} -> :ok
   end
 
   @doc """
