@@ -364,6 +364,13 @@ This assumes the generated `"conversation-<id>"` agent ids and UUID primary keys
 With integer ids, use `Integer.parse/1` in place of the cast. If you customized
 `conversation_agent_id/1`, change the pattern to match it.
 
+**For deleting a user's account,** the templates have this ready made since
+v0.24.1. Copy `end_all_conversation_sessions/1` and `running_conversation_ids/0`
+from `priv/templates/coordinator.ex.eex`, and `filter_conversation_ids/2` from
+`priv/templates/sagents.gen.persistence/context.ex.eex`. Pass the scope of the
+account being deleted, not that of an admin deleting it. Skip this if your app
+does not delete accounts.
+
 Tell the user about any delete with no code to add this to.
 
 ### 5. Update the generated module docs
@@ -589,7 +596,7 @@ Report to the user:
 ## Recommended approach for generated files
 
 Apply these steps by hand. Do not re-run the generators for this release: the
-only template changes are one function (step 4) and documentation (step 5). The
+only template changes are a few functions (step 4) and documentation (step 5). The
 clause in step 1 and the call in step 4 go in your LiveView, which no generator
 writes.
 
