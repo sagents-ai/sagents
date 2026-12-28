@@ -338,6 +338,29 @@ defmodule Sagents.TemplatesTest do
       assert before_stop =~ "Sagents.AgentServer.cancel(agent_id)"
     end
 
+    test "ends an owner's agents starting from the ones that are running", %{source: source} do
+      # Walking the owner's conversations costs a registry lookup or two for
+      # each, and nearly all of them have no agent.
+      body = function_body(source, "def end_all_conversation_sessions(scope) do")
+      assert body =~ "running_conversation_ids()"
+      assert body =~ "MyApp.Conversations.filter_conversation_ids(running_ids)"
+
+      # An unavailable registry has to stop the caller's delete, not pass for
+      # "nothing is running".
+      body = function_body(source, "defp running_conversation_ids do")
+      assert body =~ "Sagents.RegistryUnavailableError -> {:error, :registry_unavailable}"
+
+      context = render_persistence("context.ex.eex")
+
+      assert function_body(context, "def filter_conversation_ids(%Scope{} = scope") =~
+               "scope_query(scope)"
+    end
+
+    test "reads conversation ids back out of the agent ids it makes", %{source: source} do
+      assert source =~ ~S|"conversation-#{conversation_id}"|
+      assert source =~ ~S|for "conversation-" <> id <- Sagents.AgentServer.list_running_agents()|
+    end
+
     test "declares the viewer-presence contract it implements", %{source: source} do
       # A host that renames or drops one of these gets a compile warning rather
       # than an UndefinedFunctionError the next time someone switches threads.

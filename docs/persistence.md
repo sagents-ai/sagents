@@ -217,6 +217,7 @@ defmodule MyApp.Conversations do
   def update_conversation(conversation, attrs)
   def delete_conversation(conversation)
   def delete_conversation(scope, id)
+  def filter_conversation_ids(scope, conversation_ids)   # those the scope owns
   def list_conversations(scope, opts \\ [])   # newest last_message_at first
   def search_conversations(scope, query, opts \\ [])   # ranked excerpts, by conversation
   def unmatched_search_terms(scope, query, opts \\ [])   # words no conversation has
