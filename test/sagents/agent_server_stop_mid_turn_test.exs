@@ -1,0 +1,138 @@
+defmodule Sagents.AgentServerStopMidTurnTest do
+  @moduledoc """
+  An AgentServer that stops during a turn waits for the turn, persists the
+  messages it finished, and leaves it running when it takes longer.
+
+  The server is suspended before the turn is released, so what the turn sends
+  is still in the server's mailbox when `terminate/2` runs. A suspended process
+  still handles a stop.
+  """
+  use Sagents.BaseCase, async: false
+  use Mimic
+
+  alias LangChain.ChatModels.ChatAnthropic
+  alias LangChain.Function
+  alias LangChain.Message
+  alias LangChain.Message.ToolCall
+  alias Sagents.{Agent, AgentServer, TestAgentPersistence}
+
+  setup :set_mimic_global
+
+  setup do
+    TestAgentPersistence.setup()
+    on_exit(fn -> Application.delete_env(:sagents, :turn_shutdown_timeout) end)
+  end
+
+  # The first model call asks for a tool and the second answers. Each is held
+  # until the test releases it, or until the test process exits.
+  defp start_turn(turn_shutdown_timeout) do
+    Application.put_env(:sagents, :turn_shutdown_timeout, turn_shutdown_timeout)
+    test_pid = self()
+
+    stub(ChatAnthropic, :call, fn _model, messages, _tools ->
+      ref = Process.monitor(test_pid)
+      send(test_pid, {:model_called, self()})
+
+      receive do
+        :continue -> :ok
+        {:DOWN, ^ref, :process, _pid, _reason} -> :ok
+      end
+
+      if Enum.any?(messages, &(&1.role == :tool)) do
+        {:ok, [Message.new_assistant!("finished")]}
+      else
+        call = ToolCall.new!(%{call_id: "call_1", name: "lookup", arguments: %{}})
+        {:ok, [Message.new_assistant!(%{tool_calls: [call], status: :complete})]}
+      end
+    end)
+
+    lookup =
+      Function.new!(%{
+        name: "lookup",
+        description: "Look up a value",
+        function: fn _args, _context -> {:ok, "found"} end
+      })
+
+    agent_id = "stop-mid-turn-#{System.unique_integer([:positive])}"
+
+    {:ok, agent} =
+      Agent.new(
+        %{
+          agent_id: agent_id,
+          model: ChatAnthropic.new!(%{model: "claude-sonnet-4-6", api_key: "unused"}),
+          base_system_prompt: "Answer briefly.",
+          middleware: [],
+          tools: [lookup]
+        },
+        replace_default_middleware: true
+      )
+
+    server =
+      start_supervised!(
+        {AgentServer,
+         agent: agent, conversation_id: agent_id, agent_persistence: TestAgentPersistence}
+      )
+
+    :ok = AgentServer.add_message(agent_id, Message.new_user!("hi"))
+    assert_receive {:model_called, task}, 2_000
+    {agent_id, server, task}
+  end
+
+  # Lets the turn finish its tool call while the server handles no messages, and
+  # returns once the turn is held in its second model call.
+  defp finish_tool_call(server, task) do
+    :ok = :sys.suspend(server)
+    send(task, :continue)
+    assert_receive {:model_called, ^task}, 2_000
+  end
+
+  defp persisted_roles(agent_id, lifecycle) do
+    for {_id, _scope, data, %{lifecycle: ^lifecycle}} <-
+          TestAgentPersistence.get_calls_for(agent_id),
+        do: Enum.map(data["state"]["messages"], & &1["role"])
+  end
+
+  test "messages finished during the wait are persisted" do
+    {agent_id, server, task} = start_turn(50)
+    finish_tool_call(server, task)
+
+    :ok = AgentServer.stop(agent_id)
+
+    assert persisted_roles(agent_id, :on_shutdown) == [["user", "assistant", "tool"]]
+  end
+
+  test "a turn that outlasts the wait is left running" do
+    {agent_id, _server, task} = start_turn(50)
+    ref = Process.monitor(task)
+
+    :ok = AgentServer.stop(agent_id)
+    refute_received {:DOWN, ^ref, :process, ^task, _reason}
+
+    # It carries on to its next model call and then ends by itself.
+    send(task, :continue)
+    assert_receive {:model_called, ^task}, 2_000
+    send(task, :continue)
+    assert_receive {:DOWN, ^ref, :process, ^task, :normal}, 2_000
+  end
+
+  test "a turn that finishes within the wait is persisted as completed" do
+    {agent_id, server, task} = start_turn(5_000)
+    finish_tool_call(server, task)
+    send(task, :continue)
+
+    :ok = AgentServer.stop(agent_id)
+
+    assert persisted_roles(agent_id, :on_completion) == [
+             ["user", "assistant", "tool", "assistant"]
+           ]
+  end
+
+  test "stopping through the supervisor persists the same messages" do
+    {agent_id, server, task} = start_turn(50)
+    finish_tool_call(server, task)
+
+    :ok = stop_supervised(AgentServer)
+
+    assert persisted_roles(agent_id, :on_shutdown) == [["user", "assistant", "tool"]]
+  end
+end

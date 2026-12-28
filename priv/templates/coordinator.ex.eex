@@ -178,6 +178,11 @@ defmodule <%= module %> do
   Note: agents automatically stop after inactivity timeout. Only call this
   for explicit cleanup (e.g., conversation archival).
 
+  Stopping during a turn waits up to 25 seconds for the turn to finish and saves
+  what it finished by then. A turn that takes longer keeps running without a
+  server, and what it produces after that is not added to the saved agent state.
+  To end the turn, call `Sagents.AgentServer.cancel/1` first.
+
   Returns `{:ok, :stopped}`, `{:ok, :not_running}`, or
   `{:error, :registry_unavailable}` when this node cannot answer registry
   lookups at all.

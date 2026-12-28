@@ -314,6 +314,11 @@ defmodule Sagents.AgentServer do
 
   @presence_check_delay 1_000
 
+  # How long terminate/2 waits for a running turn, in milliseconds. Must stay
+  # below the `shutdown` in child_spec/1, or the supervisor kills the server
+  # before it has persisted its state.
+  @turn_shutdown_timeout 25_000
+
   # Hard ceiling on runs started by a drain with no human input in between.
   # Not configurable on purpose: ten consecutive machine-initiated runs is likely never
   # intentional, so a knob would imply a tuning decision nobody actually has to
@@ -1610,6 +1615,11 @@ defmodule Sagents.AgentServer do
 
   @doc """
   Stop the AgentServer.
+
+  Stopping during a turn waits up to 25 seconds for the turn to finish and saves
+  what it finished by then. A turn that takes longer keeps running without a
+  server, and what it produces after that is not added to the saved agent state.
+  To end the turn, call `cancel/1` first.
 
   ## Examples
 
@@ -3189,11 +3199,17 @@ defmodule Sagents.AgentServer do
             "Waiting for active task to complete. Reason: #{inspect(reason)}"
         )
 
-        # Wait up to 25 seconds for the task to complete naturally
-        # (must be less than the 30s shutdown timeout in child_spec)
-        case wait_for_task_completion(server_state.task, 25_000) do
-          {:ok, result} -> safely_adopt_final_result(server_state, result)
-          :none -> server_state
+        case wait_for_task_completion(server_state.task, turn_shutdown_timeout()) do
+          {:ok, result} ->
+            safely_adopt_final_result(server_state, result)
+
+          :none ->
+            # There is no result to adopt. The messages the turn finished are
+            # still queued as casts, which nothing handles after this, so take
+            # them in for the persist below. This does not end the turn.
+            server_state
+            |> drain_turn_casts()
+            |> drain_subagent_usage_casts()
         end
       else
         server_state
@@ -3262,6 +3278,10 @@ defmodule Sagents.AgentServer do
   end
 
   defp interrupt_restorable?(%ServerState{}), do: false
+
+  # Overridable so tests need not wait the full time. Not a documented setting.
+  defp turn_shutdown_timeout,
+    do: Application.get_env(:sagents, :turn_shutdown_timeout, @turn_shutdown_timeout)
 
   # Wait for an active Task to complete, with a timeout. Returns the task's
   # result when it finished.
