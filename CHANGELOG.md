@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.24.0
+
+Subscribing to an agent, unsubscribing, and changing a subscription's tag now take effect during a running turn. A page reloaded mid-turn receives the rest of the turn live, where before it showed nothing until the turn ended. A LiveView that moves to another conversation stops receiving the previous one's events. Stopping an agent is also more dependable: a stopped agent can be started again straight away, a turn no longer outlives the agent that was stopped, and the generated coordinator can end the agent of a conversation that is being deleted.
+
+**No breaking API changes.** An existing app compiles and runs after the dependency bump. Some behavior changes when an agent is stopped, and two small changes to code your app owns are recommended.
+
+### Upgrading from v0.23.x - v0.24.0
+
+Read
+[MIGRATION_PROMPT_v0.23.x_TO_v0.24.0.md](https://github.com/sagents-ai/sagents/blob/main/MIGRATION_PROMPT_v0.23.x_TO_v0.24.0.md).
+It is written to be handed to a coding agent. No database migration is needed.
+
+- **Recommended:** add the `handle_info/2` clause that drops another agent's late events to each LiveView that shows one conversation at a time. A few events can already be in the mailbox when the page unsubscribes, and the library cannot take them back.
+- **Recommended:** add `end_conversation_session/1` to your coordinator and call it before deleting a conversation. Without it, a running turn carries on calling the model for a conversation that is gone.
+- **Check** that your streaming components accept a tool call with no `name`. A page that joins partway through a message can receive one.
+- **Check** what calls `AgentServer.stop/1` or `Session.stop/2`. A turn still running after the 25 second wait is now ended.
+- **Check** whether your app puts `Sagents.AgentSupervisor` directly under its own supervisor. It is no longer restarted after a normal stop or an inactivity timeout. To keep the agent always running, use `Supervisor.child_spec({Sagents.AgentSupervisor, opts}, restart: :permanent)`. Agents started through `Session` or `AgentsDynamicSupervisor` need no change.
+
+### Added
+- `Sagents.Publisher.State.new/2` accepts `shared: true`, for a producer that broadcasts from a process other than its own, such as a task it starts. `AgentServer` uses it. Other producers keep the default and are unaffected. https://github.com/sagents-ai/sagents/pull/283
+- The generated coordinator has `end_conversation_session/1`, which cancels a running turn and stops the agent's whole process tree without the 25 second wait. https://github.com/sagents-ai/sagents/pull/283
+- `docs/subscriptions_and_presence.md` explains why subscribers are kept in an ETS table, the order of events for a process that joins mid-turn, and dropping late events. https://github.com/sagents-ai/sagents/pull/283
+
+### Changed
+- `AgentServer.stop/1` and `Session.stop/2` end a turn that outlasts the 25 second wait, along with its sub-agents. Before, the turn kept calling the model and running tools with no server to receive the results. Call `AgentServer.cancel/1` first to end the turn without the wait. https://github.com/sagents-ai/sagents/pull/283
+- `AgentServer.stop/1` also stops the agent's `AgentSupervisor`. https://github.com/sagents-ai/sagents/pull/283
+- `AgentSupervisor`'s default child spec is `restart: :transient`, where it was `:permanent`. It is still restarted after a crash. https://github.com/sagents-ai/sagents/pull/283
+- `Session.stop/2` returns `{:ok, :not_running}` when the agent exits between the lookup and the stop, where it used to exit with `:noproc`. https://github.com/sagents-ai/sagents/pull/283
+- A process that subscribes mid-turn can receive deltas that start partway through a message, so text can begin mid-sentence and a streaming tool call can lack its `name`. The `:llm_message` event that follows is complete. https://github.com/sagents-ai/sagents/pull/283
+- The generated `AgentLiveHelpers` docs start their example with the clause that drops another agent's events. https://github.com/sagents-ai/sagents/pull/283
+
+### Fixed
+- Subscription changes made during a turn were ignored until the turn ended, even though `unsubscribe/3` returned `:ok`. https://github.com/sagents-ai/sagents/pull/283
+- Starting an agent again after `AgentServer.stop/1` or `Session.stop/2` always failed with `:timeout_waiting_for_agent`. A start that overlaps the end of a stop or an inactivity timeout now starts the agent again. https://github.com/sagents-ai/sagents/pull/283
+- On a Horde cluster, a stopped agent was started again on another node when its own node left. https://github.com/sagents-ai/sagents/pull/283
+- Messages that a turn finished during the shutdown wait were missing from the saved state when the turn did not finish in time. https://github.com/sagents-ai/sagents/pull/283
+- An agent whose state could not be saved as a turn ended hung for 25 seconds before restarting. https://github.com/sagents-ai/sagents/pull/283
+- `docs/lifecycle.md` no longer shows `AgentServer.stop/2`, which does not exist. https://github.com/sagents-ai/sagents/pull/283
+- The `History` docs link to the `update_tool_status/4` callback correctly. https://github.com/sagents-ai/sagents/pull/282
+
+### Known limitations
+- A start that arrives while a stop is still waiting for a running turn returns `{:ok, pid}` for the agent that is about to stop. To avoid the wait, cancel the turn before stopping. https://github.com/sagents-ai/sagents/pull/283
+- A deploy, and `AgentsDynamicSupervisor.stop_agent/1`, end an agent's sub-agents before its turn gets the 25 second wait, so a turn that is waiting on a sub-agent can lose that work. This is not new in this release.
+
 ## v0.23.4
 
 The History middleware's sub-agents stop when nothing matches. A search that matches any of the words nearly always finds something, so a request about work that no past conversation holds used all 15 turns of both sub-agents, and the finder then offered unrelated conversations as candidates. The sub-agents are now told when "nothing" has been shown, and a conversation search can report the words of a query that no conversation contains, so they can tell that a name the user gave appears nowhere.
