@@ -79,6 +79,15 @@ defmodule Sagents.TemplatesTest do
       refute source =~ "handle_info({:agent, {:status_changed"
     end
 
+    test "the examples drop another agent's events before handling any", %{source: source} do
+      # Clauses match in order, so the drop clause only works above the others.
+      [before_handlers, _rest] =
+        String.split(source, "def handle_info({:agent, _agent_id, ", parts: 2)
+
+      assert before_handlers =~ "def handle_info({:agent, agent_id, _event}"
+      assert before_handlers =~ "when agent_id != current do"
+    end
+
     test "guards the conversation-load path on registry availability", %{source: source} do
       # AgentServer.get_status/1 raises Sagents.RegistryUnavailableError on a
       # draining node, past both its own `catch :exit` and this function's
@@ -319,6 +328,14 @@ defmodule Sagents.TemplatesTest do
 
       # One occurrence per subscribing path.
       assert length(String.split(source, "++ @subscribe_opts")) - 1 == 3
+    end
+
+    test "ends a conversation's agent without waiting for its turn", %{source: source} do
+      # `stop_agent/2` waits for a running turn, so the cancel has to be first.
+      [_before, body] = String.split(source, "def end_conversation_session(", parts: 2)
+      [before_stop, _rest] = String.split(body, "AgentsDynamicSupervisor.stop_agent(", parts: 2)
+
+      assert before_stop =~ "Sagents.AgentServer.cancel(agent_id)"
     end
 
     test "declares the viewer-presence contract it implements", %{source: source} do

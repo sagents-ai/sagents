@@ -261,10 +261,15 @@ presence_tracking: [
 ```elixir
 # Graceful stop (saves state if configured)
 AgentServer.stop("my-agent")
-
-# Stop with custom reason
-AgentServer.stop("my-agent", :custom_reason)
 ```
+
+Stopping during a turn waits up to 25 seconds for the turn to finish and saves
+what it finished by then. A turn that takes longer is ended, along with its
+sub-agents. To end the turn without the wait, [cancel it](#cancel-execution)
+before stopping.
+
+The agent's whole process tree is gone when `stop/1` returns, so the agent can be
+started again straight away.
 
 ### Cancel Execution
 

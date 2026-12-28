@@ -14,6 +14,14 @@ defmodule Sagents.Publisher.State do
   addressed. A process holding several subscriptions at once needs the
   envelope to name the subscription; one that holds a single subscription
   does not, and pays nothing for the option.
+
+  ## Broadcasting from another process
+
+  This struct is a value, so a process holding a copy of it does not see later
+  subscribes and unsubscribes. A producer that broadcasts from a process other
+  than itself, such as a task it started, creates its state with
+  `new(channels, shared: true)`. The current subscribers are then also kept in
+  an ETS table, which `recipients/2` reads through any copy of the struct.
   """
 
   @typedoc "A channel identifier."
@@ -33,13 +41,15 @@ defmodule Sagents.Publisher.State do
   @typedoc "One subscription: the producer's monitor on the subscriber, plus its envelope shape."
   @type entry :: %{ref: reference(), tag: tag()}
 
-  defstruct channels: %{}, monitors: %{}
+  defstruct channels: %{}, monitors: %{}, table: nil
 
   @type t :: %__MODULE__{
           # channel => %{pid => entry}
           channels: %{channel() => %{pid() => entry()}},
           # monitor_ref => {pid, channel}
-          monitors: %{reference() => {pid(), channel()}}
+          monitors: %{reference() => {pid(), channel()}},
+          # One {channel, [{pid, tag}]} row per channel, or nil when not shared
+          table: :ets.table() | nil
         }
 
   @doc """
@@ -48,11 +58,56 @@ defmodule Sagents.Publisher.State do
 
   Channels are auto-created on first subscribe, but pre-declaring them makes
   the supported set explicit at the host module level.
+
+  ## Options
+
+  - `:shared` - when `true`, keep the current subscribers in an ETS table that
+    any process holding a copy of the struct can broadcast from. The calling
+    process owns the table and is the only one that can change it, so call this
+    from the producer itself. Default: `false`.
   """
-  @spec new([channel()]) :: t()
-  def new(channels \\ [:main]) when is_list(channels) do
+  @spec new([channel()], keyword()) :: t()
+  def new(channels \\ [:main], opts \\ []) when is_list(channels) and is_list(opts) do
     channel_map = Map.new(channels, fn ch when is_atom(ch) -> {ch, %{}} end)
-    %__MODULE__{channels: channel_map, monitors: %{}}
+
+    table =
+      if Keyword.get(opts, :shared, false),
+        do: :ets.new(:sagents_subscribers, [:set, :protected, read_concurrency: true])
+
+    %__MODULE__{channels: channel_map, monitors: %{}, table: table}
+  end
+
+  @doc """
+  The `{pid, tag}` pairs a broadcast on `channel` goes to.
+
+  For a shared state these are the producer's subscribers at the time of the
+  call, however old the given struct is. Once the producer has exited there are
+  none.
+  """
+  @spec recipients(t(), channel()) :: [{pid(), tag()}]
+  def recipients(%__MODULE__{table: nil} = state, channel) when is_atom(channel) do
+    for {pid, %{tag: tag}} <- subscriber_entries(state, channel), do: {pid, tag}
+  end
+
+  def recipients(%__MODULE__{table: table}, channel) when is_atom(channel) do
+    case :ets.lookup(table, channel) do
+      [{^channel, recipients}] -> recipients
+      [] -> []
+    end
+  rescue
+    # The table goes away with the producer that owns it.
+    ArgumentError -> []
+  end
+
+  @doc false
+  # Make the struct's subscribers for `channel` the ones `recipients/2` returns
+  # to every process. A no-op when the state is not shared.
+  @spec share(t(), channel()) :: t()
+  def share(%__MODULE__{table: nil} = state, _channel), do: state
+
+  def share(%__MODULE__{table: table} = state, channel) do
+    :ets.insert(table, {channel, recipients(%{state | table: nil}, channel)})
+    state
   end
 
   @doc """
@@ -159,6 +214,17 @@ defmodule Sagents.Publisher.State do
   @spec add(t(), channel(), pid(), tag()) :: {reference(), t()}
   def add(%__MODULE__{} = state, channel, pid, tag \\ :untagged)
       when is_atom(channel) and is_pid(pid) do
+    {ref, new_state} = register(state, channel, pid, tag)
+    {ref, share(new_state, channel)}
+  end
+
+  @doc false
+  # `add/4` without `share/2`. The subscriber is recorded and monitored, but
+  # broadcasts from other processes do not reach it until the state is shared,
+  # so the producer can send it a snapshot first.
+  @spec register(t(), channel(), pid(), tag()) :: {reference(), t()}
+  def register(%__MODULE__{} = state, channel, pid, tag)
+      when is_atom(channel) and is_pid(pid) do
     channel_subs = Map.get(state.channels, channel, %{})
 
     case Map.fetch(channel_subs, pid) do
@@ -193,7 +259,7 @@ defmodule Sagents.Publisher.State do
         Process.demonitor(ref, [:flush])
         new_channels = Map.put(state.channels, channel, new_channel_subs)
         new_monitors = Map.delete(state.monitors, ref)
-        %{state | channels: new_channels, monitors: new_monitors}
+        share(%{state | channels: new_channels, monitors: new_monitors}, channel)
     end
   end
 
@@ -211,7 +277,7 @@ defmodule Sagents.Publisher.State do
       {{pid, channel}, new_monitors} ->
         channel_subs = Map.get(state.channels, channel, %{}) |> Map.delete(pid)
         new_channels = Map.put(state.channels, channel, channel_subs)
-        {:ok, %{state | channels: new_channels, monitors: new_monitors}}
+        {:ok, share(%{state | channels: new_channels, monitors: new_monitors}, channel)}
     end
   end
 

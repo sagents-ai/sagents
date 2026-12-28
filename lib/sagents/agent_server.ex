@@ -314,6 +314,11 @@ defmodule Sagents.AgentServer do
 
   @presence_check_delay 1_000
 
+  # How long terminate/2 waits for a running turn, in milliseconds. Must stay
+  # below the `shutdown` in child_spec/1, or the supervisor kills the server
+  # before it has persisted its state.
+  @turn_shutdown_timeout 25_000
+
   # Hard ceiling on runs started by a drain with no human input in between.
   # Not configurable on purpose: ten consecutive machine-initiated runs is likely never
   # intentional, so a knob would imply a tuning decision nobody actually has to
@@ -841,6 +846,11 @@ defmodule Sagents.AgentServer do
   Mirrors `subscribe/3`, and accepts the same `channel_or_opts` shapes. `:tag`
   and `:tagged` are ignored here — removal is by pid and channel. Always
   returns `:ok`.
+
+  Takes effect during a running turn. Events that were already sent, or were
+  being sent at that moment, can still arrive after this returns. A process that
+  moves from one agent to another tags its subscriptions so it can recognize and
+  ignore them.
 
   An unavailable registry is `:ok` rather than an error: the subscription lives
   on a process this node cannot reach, the producer's own monitor cleans up the
@@ -1606,6 +1616,13 @@ defmodule Sagents.AgentServer do
   @doc """
   Stop the AgentServer.
 
+  Stopping during a turn waits up to 25 seconds for the turn to finish and saves
+  what it finished by then. A turn that takes longer is ended, along with its
+  sub-agents. To end the turn without the wait, call `cancel/1` first.
+
+  The agent's `Sagents.AgentSupervisor` is stopped too. Both are gone when this
+  returns, so the agent can be started again straight away.
+
   ## Examples
 
       :ok = AgentServer.stop("my-agent-1")
@@ -1613,7 +1630,45 @@ defmodule Sagents.AgentServer do
   @spec stop(String.t()) :: :ok
   def stop(agent_id) do
     ProcessRegistry.ensure_available!(:"AgentServer.stop/1")
-    GenServer.stop(get_name(agent_id))
+    server = get_name(agent_id)
+    supervisor = supervisor_of(agent_id, GenServer.whereis(server))
+
+    # The server goes first, so its sub-agents are still there while it waits for
+    # the turn. Its supervisor does not restart it after a `:normal` exit.
+    :ok = GenServer.stop(server)
+    stop_empty_supervisor(supervisor)
+  end
+
+  # The AgentSupervisor running `server`, or nil when it was started some other
+  # way. Its children are checked because, after a name conflict, the name can
+  # belong to another process tree. The server itself is not asked: it may be too
+  # busy to answer, and stopping it does not depend on that.
+  defp supervisor_of(agent_id, server) do
+    with {:ok, supervisor} <- AgentSupervisor.get_pid(agent_id),
+         children = Supervisor.which_children(supervisor),
+         true <- Enum.any?(children, fn {_id, pid, _type, _modules} -> pid == server end) do
+      supervisor
+    else
+      _not_found_or_not_its_supervisor -> nil
+    end
+  catch
+    :exit, _reason -> nil
+  end
+
+  # A supervisor without its AgentServer still holds the agent's name, which
+  # blocks the next start, and Horde would start the agent again on another node
+  # when this one leaves. The reason is `:normal` so that a process linked to the
+  # supervisor is not taken down with it.
+  defp stop_empty_supervisor(nil), do: :ok
+
+  defp stop_empty_supervisor(supervisor) do
+    Supervisor.stop(supervisor, :normal)
+  catch
+    # Something else stopped it first.
+    :exit, :noproc -> :ok
+    :exit, {:noproc, _call} -> :ok
+    :exit, {:normal, _call} -> :ok
+    :exit, {:shutdown, _call} -> :ok
   end
 
   @doc """
@@ -2023,8 +2078,10 @@ defmodule Sagents.AgentServer do
     # `:tag` / `:tagged`. `tagged: true` resolves to this agent's id.
     initial_subscribers = Keyword.get(opts, :initial_subscribers, [])
 
+    # Shared because the execution task broadcasts most of a turn's events, and
+    # subscribers come and go while it runs.
     publisher_state =
-      Publisher.State.new([:main, :debug])
+      Publisher.State.new([:main, :debug], shared: true)
       |> Publisher.State.seed(initial_subscribers, agent.agent_id)
 
     server_state = %ServerState{
@@ -3182,11 +3239,12 @@ defmodule Sagents.AgentServer do
             "Waiting for active task to complete. Reason: #{inspect(reason)}"
         )
 
-        # Wait up to 25 seconds for the task to complete naturally
-        # (must be less than the 30s shutdown timeout in child_spec)
-        case wait_for_task_completion(server_state.task, 25_000) do
-          {:ok, result} -> safely_adopt_final_result(server_state, result)
-          :none -> server_state
+        case wait_for_task_completion(server_state.task, turn_shutdown_timeout()) do
+          {:ok, result} ->
+            safely_adopt_final_result(server_state, result)
+
+          :none ->
+            end_unfinished_turn(server_state)
         end
       else
         server_state
@@ -3256,23 +3314,71 @@ defmodule Sagents.AgentServer do
 
   defp interrupt_restorable?(%ServerState{}), do: false
 
+  # Overridable so tests need not wait the full time. Not a documented setting.
+  defp turn_shutdown_timeout,
+    do: Application.get_env(:sagents, :turn_shutdown_timeout, @turn_shutdown_timeout)
+
   # Wait for an active Task to complete, with a timeout. Returns the task's
   # result when it finished.
-  defp wait_for_task_completion(%Task{ref: ref}, max_wait_ms) do
-    receive do
-      {^ref, result} ->
-        # Task completed, clean up the DOWN message
-        Process.demonitor(ref, [:flush])
-        {:ok, result}
+  #
+  # A server that crashed while handling the end of the turn has already taken
+  # the task's messages, and nothing more will arrive for `ref`. The monitor
+  # made here reports a task that is gone, so there is no wait for it. A result
+  # still in the mailbox is found first, because the task sent it before it
+  # exited.
+  defp wait_for_task_completion(%Task{ref: ref, pid: pid}, max_wait_ms) do
+    monitor = Process.monitor(pid)
 
-      {:DOWN, ^ref, :process, _pid, _reason} ->
-        # Task process died
-        :none
-    after
-      max_wait_ms ->
-        Logger.warning("Timed out waiting for active task during shutdown")
-        :none
+    result =
+      receive do
+        {^ref, result} ->
+          # Task completed, clean up the DOWN message
+          Process.demonitor(ref, [:flush])
+          {:ok, result}
+
+        {:DOWN, down_ref, :process, _pid, _reason} when down_ref in [ref, monitor] ->
+          # Task process died
+          :none
+      after
+        max_wait_ms ->
+          Logger.warning("Timed out waiting for active task during shutdown")
+          :none
+      end
+
+    Process.demonitor(monitor, [:flush])
+    result
+  end
+
+  # End a turn that did not finish while the server waited for it. A server that
+  # exits with `:normal` does not take its linked task with it, and the task
+  # would carry on calling the model and running tools with nothing to receive
+  # the results. Its sub-agents have their own supervisor, so they are ended
+  # separately.
+  #
+  # The messages the turn finished are still queued as casts, which nothing
+  # handles after this, so they are taken in for the :on_shutdown persist.
+  defp end_unfinished_turn(%ServerState{task: task} = server_state) do
+    result = Task.shutdown(task, :brutal_kill)
+    safely_cancel_all_subagents(server_state)
+
+    case result do
+      # The turn finished between the end of the wait and the kill.
+      {:ok, final_result} ->
+        safely_adopt_final_result(server_state, final_result)
+
+      _ended ->
+        server_state
+        |> drain_turn_casts()
+        |> drain_subagent_usage_casts()
     end
+  end
+
+  # The registry may already be stopping. Failing to find the sub-agents must
+  # not prevent the state from being persisted.
+  defp safely_cancel_all_subagents(server_state) do
+    cancel_all_subagents(server_state)
+  catch
+    _kind, _reason -> :ok
   end
 
   # A run that finishes while the server is stopping has no handle_info left to
@@ -3414,8 +3520,8 @@ defmodule Sagents.AgentServer do
 
     %{
       # Sagents-only callback. Fires after before_model hooks, before the LLM call.
-      # Casts to the GenServer so the broadcast uses the live publisher state
-      # (subscribers that joined mid-turn) instead of the closure's snapshot.
+      # Casts to the GenServer because the server also adopts the prepared state,
+      # which makes middleware-injected messages visible through get_state/1.
       on_after_middleware: fn prepared_state ->
         safe_cast(server_name, {:after_middleware_broadcast, exec_seq, prepared_state})
       end,

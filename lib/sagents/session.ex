@@ -479,6 +479,13 @@ defmodule Sagents.Session do
 
   @doc """
   Stop the agent session for a conversation. No-op if nothing is running.
+
+  Stopping during a turn waits up to 25 seconds for the turn to finish and saves
+  what it finished by then. A turn that takes longer is ended, along with its
+  sub-agents. To end the turn without the wait, call
+  `Sagents.AgentServer.cancel/1` first.
+
+  The conversation can start an agent again as soon as this returns.
   """
   @spec stop(config(), conversation_id :: term()) ::
           {:ok, :stopped | :not_running} | {:error, :registry_unavailable}
@@ -490,12 +497,20 @@ defmodule Sagents.Session do
         {:ok, :not_running}
 
       {:ok, _pid} ->
-        AgentServer.stop(agent_id)
-        {:ok, :stopped}
+        stop_server(agent_id)
 
       {:error, :registry_unavailable} = error ->
         error
     end
+  end
+
+  # A name can stay registered for a moment after its process has exited, so the
+  # agent found by the lookup may already be gone.
+  defp stop_server(agent_id) do
+    AgentServer.stop(agent_id)
+    {:ok, :stopped}
+  catch
+    :exit, {:noproc, _call} -> {:ok, :not_running}
   end
 
   @doc """

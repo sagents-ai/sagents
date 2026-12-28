@@ -73,7 +73,9 @@ defmodule Sagents.AgentSupervisor do
       {:ok, sup_pid} = AgentSupervisor.start_link(agent: agent)
   """
 
-  use Supervisor
+  # `:transient` because a `:normal` exit means the agent was stopped or timed
+  # out. A supervisor that restarted it would undo that.
+  use Supervisor, restart: :transient
   require Logger
 
   alias Sagents.Agent

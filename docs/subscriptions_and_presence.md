@@ -18,6 +18,10 @@ For an `AgentServer`, two channels exist:
 
 `FileSystemServer` exposes a single `:main` channel for file change events.
 
+An `AgentServer` also keeps its current subscribers in an ETS table, because
+the events of a turn are sent from another process. See
+[Why Subscribers Are Kept in an ETS Table](#why-subscribers-are-kept-in-an-ets-table).
+
 The producer monitors each subscriber, so subscriber departure cleans up the
 producer's bookkeeping automatically. To detect producer death, the
 subscriber side uses its own monitor on the producer pid (see
@@ -275,6 +279,18 @@ value truthy". See `Sagents.Subscriber.subscribe_to_agent/3` for the full
 option list, and [Viewing several conversations from one
 process](#viewing-several-conversations-from-one-process) for why a
 multi-subscription host needs one.
+
+A process that shows one agent at a time also needs the tag when it moves to
+another agent. A few events of the previous agent can already be in its mailbox
+when it unsubscribes, and only the tag tells them apart. With `tagged: true`, a
+LiveView drops them with one clause above its other `{:agent, _, _}` clauses:
+
+```elixir
+def handle_info({:agent, agent_id, _event}, %{assigns: %{agent_id: current}} = socket)
+    when agent_id != current do
+  {:noreply, socket}
+end
+```
 
 The event payloads below are written in the bare form. A tagged subscription
 sees the same payloads with the tag inserted after `:agent`.
@@ -636,6 +652,15 @@ sequential), but:
 - Streaming deltas may batch multiple tokens.
 - State updates are eventual (not transactional).
 
+Subscribing, unsubscribing and changing a tag take effect during a running
+turn:
+
+- A new subscriber gets the status snapshot first, then the rest of the turn.
+  If it joins partway through a message, it sees only the remaining deltas, so
+  the text can begin mid-sentence and a streaming tool call can lack its `name`.
+  The `{:llm_message, msg}` that follows is complete.
+- After unsubscribing, a few events that were already sent can still arrive.
+
 Recommended consumer patterns:
 
 - Use `{:llm_message, msg}` for final message content rather than
@@ -644,6 +669,77 @@ Recommended consumer patterns:
 - Treat `{:todos_updated, todos}` as a snapshot replacement.
 - Always handle `{:agent_shutdown, _}` (and `:DOWN` if you installed your
   own monitor) so the UI can react to the agent going away.
+
+## Why Subscribers Are Kept in an ETS Table
+
+You do not need this section to subscribe to events. It explains how a running
+turn reaches the right subscribers, and what to do if you write your own
+`Sagents.Publisher` producer.
+
+### The problem: a turn runs in another process
+
+An `AgentServer` runs each turn in a separate task, so the server stays free to
+answer calls while the model is working. That task sends most of the turn's
+events itself.
+
+The subscriber list is part of the server's state, and processes do not share
+state. The task gets a copy of the list when the turn starts, and that copy
+never changes. A turn can last minutes, and during it people reload the page,
+open a second tab, or move to another conversation. With only its copy, the task
+would keep sending to a process that has unsubscribed and send nothing to one
+that has just joined.
+
+Sending every event through the server instead would not work well. The server
+stops handling messages while it cancels a turn or shuts down, so events sent
+during that time would be held up or lost. Every streamed delta would also be
+copied to the server before being sent on.
+
+### How the table solves it
+
+The server creates and owns an ETS table with one row per channel, holding that
+channel's current subscribers and their tags:
+
+```elixir
+{:main, [{#PID<0.512.0>, {:tag, "conversation-123"}}, {#PID<0.534.0>, :untagged}]}
+{:debug, []}
+```
+
+1. When a process subscribes, unsubscribes, changes its tag or dies, the server
+   updates its own state and then rewrites that channel's row.
+2. The task's copy of the state includes a reference to the table. The reference
+   stays valid when the rest of the copy is out of date.
+3. Each broadcast reads the row at that moment and sends to the processes in it.
+
+Some properties follow from this design:
+
+- **Only the server writes.** Any process on the node can read the table, but
+  only its owner can change it, so there is still one source of truth.
+- **A broadcast never sees a partial change.** A channel's subscribers are a
+  single row, which is read and replaced as a whole.
+- **The status snapshot comes first.** The server records a new subscriber, sends
+  it the snapshot, and only then writes the row. The task cannot reach the
+  subscriber before that.
+- **The table ends with the server.** ETS deletes a table when its owner exits. A
+  broadcast after that finds no subscribers and does nothing.
+- **Subscribers can be on other nodes.** Only the server and its task read the
+  table, and they run on the same node. The events are ordinary messages.
+
+### When to use `shared: true`
+
+The table is optional. A producer asks for it when it creates its publisher
+state:
+
+```elixir
+Sagents.Publisher.State.new([:main, :debug], shared: true)
+```
+
+| Option | Use it when | Example |
+|--------|-------------|---------|
+| `shared: true` | Another process, such as a task, broadcasts the producer's events | `AgentServer` |
+| `shared: false` (default) | The producer sends all of its own events, so its list is always current | `FileSystemServer` |
+
+Call `new/2` from the producer itself, normally in `init/1`. The process that
+calls it owns the table, and only that process can add or remove subscribers.
 
 ## Best Practices
 

@@ -23,8 +23,14 @@ defmodule <%= module %> do
 
     2. In `handle_info/2`, route agent events, `{:DOWN, ref, :process, _, _}`
        and `%Phoenix.Socket.Broadcast{event: "presence_diff"}` here. Events
-       carry the agent id, so a socket that later shows more than one
-       conversation routes on it rather than reworking every clause:
+       carry the agent id. The first clause drops those of an agent the socket
+       no longer shows, because a few can already be in the mailbox when it
+       unsubscribes. Keep it above every other `{:agent, _, _}` clause:
+
+           def handle_info({:agent, agent_id, _event}, %{assigns: %{agent_id: current}} = socket)
+               when agent_id != current do
+             {:noreply, socket}
+           end
 
            def handle_info({:agent, _agent_id, {:status_changed, :running, nil}}, socket) do
              {:noreply, AgentLiveHelpers.handle_status_running(socket)}
@@ -65,9 +71,9 @@ defmodule <%= module %> do
   restricted to that. Presence bookkeeping is a set, so such a host holds an
   entry per conversation and manages them through
   `<%= subscriber_session_alias %>.sync_tracked_viewers/2` beside whatever these
-  helpers do for its primary conversation. Note that the event envelope does not
-  yet name its source agent, so routing events to per-conversation UI needs a
-  subscriber process per conversation today.
+  helpers do for its primary conversation. Every event names its source agent, so
+  such a host routes on the id in `{:agent, agent_id, event}` instead of dropping
+  the events of all agents but one.
 
   ## Customization
 

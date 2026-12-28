@@ -67,4 +67,41 @@ defmodule Sagents.Horde.StopAgentTest do
                "on #{node(pid)} that is still running"
     end
   end
+
+  test "AgentServer.stop/1 stops the whole tree from any node", %{nodes: [node1, node2]} do
+    for attempt <- 1..@attempts do
+      agent_id = "stop-server-test-#{attempt}-#{System.unique_integer([:positive])}"
+      {start_node, stop_node} = if rem(attempt, 2) == 0, do: {node1, node2}, else: {node2, node1}
+
+      assert {:ok, supervisor} =
+               :rpc.call(start_node, Sagents.ClusterTestHelper, :start_agent, [agent_id])
+
+      wait_until_visible(stop_node, agent_id)
+      assert :ok = :rpc.call(stop_node, Sagents.AgentServer, :stop, [agent_id])
+      refute :rpc.call(node(supervisor), Process, :alive?, [supervisor])
+
+      # The name is free, so the agent can start again straight away.
+      assert {:ok, _supervisor} =
+               :rpc.call(stop_node, Sagents.ClusterTestHelper, :start_agent, [agent_id])
+
+      assert {:ok, server} = :rpc.call(stop_node, Sagents.AgentServer, :fetch_pid, [agent_id])
+      assert :rpc.call(node(server), Process, :alive?, [server])
+    end
+  end
+
+  # The supervisor and the server register separately, and each reaches the
+  # other node's replica on its own.
+  defp wait_until_visible(node, agent_id, attempts \\ 500) do
+    with {:ok, _supervisor} <- :rpc.call(node, Sagents.AgentSupervisor, :get_pid, [agent_id]),
+         {:ok, _server} <- :rpc.call(node, Sagents.AgentServer, :fetch_pid, [agent_id]) do
+      :ok
+    else
+      _not_yet when attempts > 0 ->
+        Process.sleep(10)
+        wait_until_visible(node, agent_id, attempts - 1)
+
+      _not_yet ->
+        flunk("#{agent_id} did not become visible on #{node}")
+    end
+  end
 end

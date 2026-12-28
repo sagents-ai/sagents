@@ -322,6 +322,40 @@ defmodule Sagents.Horde.NodeTransferTest do
       LocalCluster.stop(cluster)
     end
 
+    test "an agent stopped with AgentServer.stop/1 is not started again" do
+      {cluster, [node1, node2]} = start_horde_cluster(2)
+
+      # Horde chooses the node, so of three agents at least two share one.
+      {departing_node, [{stopped_id, _pid1}, {running_id, _pid2} | _rest]} =
+        for i <- 1..3 do
+          start_agent_on_cluster(node1, "stopped-#{i}-#{System.unique_integer([:positive])}")
+        end
+        |> Enum.group_by(fn {_id, pid} -> node(pid) end)
+        |> Enum.max_by(fn {_node, agents} -> length(agents) end)
+
+      surviving_node = if departing_node == node1, do: node2, else: node1
+      ids = [stopped_id, running_id]
+
+      assert :ok =
+               wait_for_replication(surviving_node, departing_node, ids, @replication_timeout)
+
+      assert :ok = :rpc.call(surviving_node, Sagents.AgentServer, :stop, [stopped_id])
+
+      # Let the removal reach the surviving node as well.
+      Process.sleep(@convergence_settle)
+      LocalCluster.stop(cluster, departing_node)
+
+      # The agent that was left running moves, which shows that the departure
+      # was handled. Both would be started by the same pass.
+      assert {:ok, _pid} = wait_for_agent(surviving_node, running_id, @redistribution_timeout)
+      Process.sleep(@convergence_settle)
+
+      assert {:error, :not_running} =
+               :rpc.call(surviving_node, Sagents.AgentServer, :fetch_pid, [stopped_id])
+
+      LocalCluster.stop(cluster)
+    end
+
     test "normal agent shutdown (inactivity) does not trigger redistribution" do
       {cluster, [node1, node2]} = start_horde_cluster(2)
 
