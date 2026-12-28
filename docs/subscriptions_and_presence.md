@@ -636,6 +636,15 @@ sequential), but:
 - Streaming deltas may batch multiple tokens.
 - State updates are eventual (not transactional).
 
+Subscribing, unsubscribing and changing a tag take effect during a running
+turn:
+
+- A new subscriber gets the status snapshot first, then the rest of the turn.
+  If it joins partway through a message, it sees only the remaining deltas, so
+  the text can begin mid-sentence and a streaming tool call can lack its `name`.
+  The `{:llm_message, msg}` that follows is complete.
+- After unsubscribing, a few events that were already sent can still arrive.
+
 Recommended consumer patterns:
 
 - Use `{:llm_message, msg}` for final message content rather than

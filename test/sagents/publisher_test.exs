@@ -313,6 +313,128 @@ defmodule Sagents.PublisherTest do
     end
   end
 
+  # A producer whose subscribers can be read from other processes. Its
+  # on_subscribed/3 reports the recipients visible at that point.
+  defmodule SharedProducer do
+    use GenServer
+    use Sagents.Publisher, state_field: :publisher
+
+    defstruct publisher: nil
+
+    def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts)
+
+    def get_publisher(server), do: GenServer.call(server, :get_publisher)
+
+    @impl true
+    def init(opts) do
+      pub =
+        PubState.new([:main], shared: true)
+        |> PubState.seed(Keyword.get(opts, :initial_subscribers, []))
+
+      {:ok, %__MODULE__{publisher: pub}}
+    end
+
+    def on_subscribed(channel, subscriber_pid, state) do
+      send(subscriber_pid, {:during_hook, PubState.recipients(state.publisher, channel)})
+      state
+    end
+
+    @impl true
+    def handle_call(:get_publisher, _from, state), do: {:reply, state.publisher, state}
+
+    @impl true
+    def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+      {:matched, new_pub} = Publisher.handle_down(state.publisher, ref, pid)
+      {:noreply, %{state | publisher: new_pub}}
+    end
+  end
+
+  # The producer and the test each get their own :DOWN for a dead subscriber,
+  # in no particular order, so the removal is awaited rather than assumed.
+  defp await_recipients(publisher, channel, expected, attempts \\ 200) do
+    case PubState.recipients(publisher, channel) do
+      ^expected ->
+        :ok
+
+      _other when attempts > 0 ->
+        receive do
+        after
+          5 -> await_recipients(publisher, channel, expected, attempts - 1)
+        end
+
+      other ->
+        flunk("expected recipients #{inspect(expected)}, got: #{inspect(other)}")
+    end
+  end
+
+  describe "recipients/2 with shared: true" do
+    test "an old copy of the state sees every later change" do
+      server = start_supervised!(SharedProducer)
+      old_copy = SharedProducer.get_publisher(server)
+      me = self()
+
+      assert PubState.recipients(old_copy, :main) == []
+
+      {:ok, ^server, _ref} = Publisher.subscribe(server)
+      assert PubState.recipients(old_copy, :main) == [{me, :untagged}]
+
+      {:ok, ^server, _ref} = Publisher.subscribe(server, :main, nil, {:tag, :card})
+      assert PubState.recipients(old_copy, :main) == [{me, {:tag, :card}}]
+
+      Publisher.broadcast(old_copy, :main, :bare, &{:tagged, &1})
+      assert_received {:tagged, :card}
+
+      :ok = Publisher.unsubscribe(server)
+      assert PubState.recipients(old_copy, :main) == []
+    end
+
+    test "a subscriber that dies is removed" do
+      server = start_supervised!(SharedProducer)
+      old_copy = SharedProducer.get_publisher(server)
+      subscriber = spawn(fn -> receive do: (:exit -> :ok) end)
+
+      {:ok, ^server, _ref} = Publisher.subscribe(server, :main, subscriber)
+      assert PubState.recipients(old_copy, :main) == [{subscriber, :untagged}]
+
+      send(subscriber, :exit)
+      await_recipients(old_copy, :main, [])
+    end
+
+    test "a new subscriber is not visible until on_subscribed/3 has run" do
+      server = start_supervised!(SharedProducer)
+
+      {:ok, ^server, _ref} = Publisher.subscribe(server)
+
+      assert_received {:during_hook, []}
+    end
+
+    test "seeded subscribers are included" do
+      server = start_supervised!({SharedProducer, initial_subscribers: [{:main, self()}]})
+      publisher = SharedProducer.get_publisher(server)
+
+      assert PubState.recipients(publisher, :main) == [{self(), :untagged}]
+    end
+
+    test "there are none once the producer has exited" do
+      server = start_supervised!({SharedProducer, initial_subscribers: [{:main, self()}]})
+      publisher = SharedProducer.get_publisher(server)
+
+      :ok = stop_supervised(SharedProducer)
+
+      assert PubState.recipients(publisher, :main) == []
+    end
+  end
+
+  describe "recipients/2 without shared: true" do
+    test "reads the given struct" do
+      state = PubState.new([:main])
+      {_ref, subscribed} = PubState.add(state, :main, self(), {:tag, :card})
+
+      assert PubState.recipients(state, :main) == []
+      assert PubState.recipients(subscribed, :main) == [{self(), {:tag, :card}}]
+    end
+  end
+
   describe "resolve_tag/2" do
     test "an empty option list is untagged" do
       assert PubState.resolve_tag([], "agent-1") == :untagged

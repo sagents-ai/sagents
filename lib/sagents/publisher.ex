@@ -43,6 +43,11 @@ defmodule Sagents.Publisher do
         end
       end
 
+  A producer that broadcasts from another process, such as a task it started,
+  passes `shared: true` to `Sagents.Publisher.State.new/2`. The copy of the
+  state that process holds then reaches the current subscribers, including ones
+  that joined or left after the copy was made.
+
   ## Consumer side
 
   Subscribers locate the producer by name (typically via
@@ -162,7 +167,9 @@ defmodule Sagents.Publisher do
         already_subscribed? =
           Sagents.Publisher.State.subscribed?(pub, channel, subscriber_pid)
 
-        {ref, new_pub} = Sagents.Publisher.State.add(pub, channel, subscriber_pid, tag)
+        {ref, new_pub} =
+          Sagents.Publisher.State.register(pub, channel, subscriber_pid, tag)
+
         new_state = Map.put(state, @publisher_state_field, new_pub)
 
         new_state =
@@ -171,6 +178,12 @@ defmodule Sagents.Publisher do
           else
             on_subscribed(channel, subscriber_pid, new_state)
           end
+
+        # Shared only now, so a broadcast from another process cannot reach the
+        # subscriber ahead of the snapshot on_subscribed/3 sends.
+        new_state
+        |> Map.fetch!(@publisher_state_field)
+        |> Sagents.Publisher.State.share(channel)
 
         {:reply, {:ok, self(), ref}, new_state}
       end
@@ -254,7 +267,8 @@ defmodule Sagents.Publisher do
   end
 
   # ---------------------------------------------------------------------------
-  # Server-side helpers (called from inside the producer GenServer)
+  # Server-side helpers. Broadcasting from a process other than the producer
+  # needs a shared publisher state.
   # ---------------------------------------------------------------------------
 
   @doc """
@@ -268,8 +282,8 @@ defmodule Sagents.Publisher do
   @spec broadcast(PubState.t(), channel(), term()) :: PubState.t()
   def broadcast(%PubState{} = pub, channel, message) when is_atom(channel) do
     pub
-    |> PubState.subscribers(channel)
-    |> Enum.each(fn pid -> send(pid, message) end)
+    |> PubState.recipients(channel)
+    |> Enum.each(fn {pid, _tag} -> send(pid, message) end)
 
     pub
   end
@@ -287,10 +301,10 @@ defmodule Sagents.Publisher do
   def broadcast(%PubState{} = pub, channel, untagged_message, tag_fun)
       when is_atom(channel) and is_function(tag_fun, 1) do
     pub
-    |> PubState.subscriber_entries(channel)
+    |> PubState.recipients(channel)
     |> Enum.each(fn
-      {pid, %{tag: :untagged}} -> send(pid, untagged_message)
-      {pid, %{tag: {:tag, tag}}} -> send(pid, tag_fun.(tag))
+      {pid, :untagged} -> send(pid, untagged_message)
+      {pid, {:tag, tag}} -> send(pid, tag_fun.(tag))
     end)
 
     pub

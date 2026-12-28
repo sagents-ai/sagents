@@ -842,6 +842,11 @@ defmodule Sagents.AgentServer do
   and `:tagged` are ignored here — removal is by pid and channel. Always
   returns `:ok`.
 
+  Takes effect during a running turn. Events that were already sent, or were
+  being sent at that moment, can still arrive after this returns. A process that
+  moves from one agent to another tags its subscriptions so it can recognize and
+  ignore them.
+
   An unavailable registry is `:ok` rather than an error: the subscription lives
   on a process this node cannot reach, the producer's own monitor cleans up the
   entry when the subscriber goes away, and there is nothing for a caller to do
@@ -2023,8 +2028,10 @@ defmodule Sagents.AgentServer do
     # `:tag` / `:tagged`. `tagged: true` resolves to this agent's id.
     initial_subscribers = Keyword.get(opts, :initial_subscribers, [])
 
+    # Shared because the execution task broadcasts most of a turn's events, and
+    # subscribers come and go while it runs.
     publisher_state =
-      Publisher.State.new([:main, :debug])
+      Publisher.State.new([:main, :debug], shared: true)
       |> Publisher.State.seed(initial_subscribers, agent.agent_id)
 
     server_state = %ServerState{
@@ -3414,8 +3421,8 @@ defmodule Sagents.AgentServer do
 
     %{
       # Sagents-only callback. Fires after before_model hooks, before the LLM call.
-      # Casts to the GenServer so the broadcast uses the live publisher state
-      # (subscribers that joined mid-turn) instead of the closure's snapshot.
+      # Casts to the GenServer because the server also adopts the prepared state,
+      # which makes middleware-injected messages visible through get_state/1.
       on_after_middleware: fn prepared_state ->
         safe_cast(server_name, {:after_middleware_broadcast, exec_seq, prepared_state})
       end,
