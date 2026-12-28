@@ -179,9 +179,9 @@ defmodule <%= module %> do
   for explicit cleanup (e.g., conversation archival).
 
   Stopping during a turn waits up to 25 seconds for the turn to finish and saves
-  what it finished by then. A turn that takes longer keeps running without a
-  server, and what it produces after that is not added to the saved agent state.
-  To end the turn, call `Sagents.AgentServer.cancel/1` first.
+  what it finished by then. A turn that takes longer is ended, along with its
+  sub-agents. To end the turn without the wait, call
+  `Sagents.AgentServer.cancel/1` first.
 
   Returns `{:ok, :stopped}`, `{:ok, :not_running}`, or
   `{:error, :registry_unavailable}` when this node cannot answer registry

@@ -1,7 +1,7 @@
 defmodule Sagents.AgentServerStopMidTurnTest do
   @moduledoc """
   An AgentServer that stops during a turn waits for the turn, persists the
-  messages it finished, and leaves it running when it takes longer.
+  messages it finished, and ends it when it takes longer.
 
   The server is suspended before the turn is released, so what the turn sends
   is still in the server's mailbox when `terminate/2` runs. A suspended process
@@ -14,7 +14,7 @@ defmodule Sagents.AgentServerStopMidTurnTest do
   alias LangChain.Function
   alias LangChain.Message
   alias LangChain.Message.ToolCall
-  alias Sagents.{Agent, AgentServer, TestAgentPersistence}
+  alias Sagents.{Agent, AgentServer, SubAgentsDynamicSupervisor, TestAgentPersistence}
 
   setup :set_mimic_global
 
@@ -101,18 +101,28 @@ defmodule Sagents.AgentServerStopMidTurnTest do
     assert persisted_roles(agent_id, :on_shutdown) == [["user", "assistant", "tool"]]
   end
 
-  test "a turn that outlasts the wait is left running" do
+  test "a turn that outlasts the wait is ended" do
     {agent_id, _server, task} = start_turn(50)
     ref = Process.monitor(task)
 
     :ok = AgentServer.stop(agent_id)
-    refute_received {:DOWN, ^ref, :process, ^task, _reason}
 
-    # It carries on to its next model call and then ends by itself.
-    send(task, :continue)
-    assert_receive {:model_called, ^task}, 2_000
-    send(task, :continue)
-    assert_receive {:DOWN, ^ref, :process, ^task, :normal}, 2_000
+    assert_receive {:DOWN, ^ref, :process, ^task, :killed}, 2_000
+  end
+
+  test "the sub-agents of a turn that outlasts the wait are ended" do
+    {agent_id, _server, _task} = start_turn(50)
+    supervisor = start_supervised!({SubAgentsDynamicSupervisor, agent_id: agent_id})
+
+    # Stands in for a sub-agent that is blocked in a model call.
+    {:ok, sub_agent} =
+      DynamicSupervisor.start_child(supervisor, {Task, fn -> Process.sleep(:infinity) end})
+
+    ref = Process.monitor(sub_agent)
+
+    :ok = AgentServer.stop(agent_id)
+
+    assert_receive {:DOWN, ^ref, :process, ^sub_agent, :shutdown}, 2_000
   end
 
   test "a turn that finishes within the wait is persisted as completed" do

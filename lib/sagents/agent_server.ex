@@ -1617,9 +1617,8 @@ defmodule Sagents.AgentServer do
   Stop the AgentServer.
 
   Stopping during a turn waits up to 25 seconds for the turn to finish and saves
-  what it finished by then. A turn that takes longer keeps running without a
-  server, and what it produces after that is not added to the saved agent state.
-  To end the turn, call `cancel/1` first.
+  what it finished by then. A turn that takes longer is ended, along with its
+  sub-agents. To end the turn without the wait, call `cancel/1` first.
 
   ## Examples
 
@@ -3204,12 +3203,7 @@ defmodule Sagents.AgentServer do
             safely_adopt_final_result(server_state, result)
 
           :none ->
-            # There is no result to adopt. The messages the turn finished are
-            # still queued as casts, which nothing handles after this, so take
-            # them in for the persist below. This does not end the turn.
-            server_state
-            |> drain_turn_casts()
-            |> drain_subagent_usage_casts()
+            end_unfinished_turn(server_state)
         end
       else
         server_state
@@ -3300,6 +3294,38 @@ defmodule Sagents.AgentServer do
         Logger.warning("Timed out waiting for active task during shutdown")
         :none
     end
+  end
+
+  # End a turn that did not finish while the server waited for it. A server that
+  # exits with `:normal` does not take its linked task with it, and the task
+  # would carry on calling the model and running tools with nothing to receive
+  # the results. Its sub-agents have their own supervisor, so they are ended
+  # separately.
+  #
+  # The messages the turn finished are still queued as casts, which nothing
+  # handles after this, so they are taken in for the :on_shutdown persist.
+  defp end_unfinished_turn(%ServerState{task: task} = server_state) do
+    result = Task.shutdown(task, :brutal_kill)
+    safely_cancel_all_subagents(server_state)
+
+    case result do
+      # The turn finished between the end of the wait and the kill.
+      {:ok, final_result} ->
+        safely_adopt_final_result(server_state, final_result)
+
+      _ended ->
+        server_state
+        |> drain_turn_casts()
+        |> drain_subagent_usage_casts()
+    end
+  end
+
+  # The registry may already be stopping. Failing to find the sub-agents must
+  # not prevent the state from being persisted.
+  defp safely_cancel_all_subagents(server_state) do
+    cancel_all_subagents(server_state)
+  catch
+    _kind, _reason -> :ok
   end
 
   # A run that finishes while the server is stopping has no handle_info left to
