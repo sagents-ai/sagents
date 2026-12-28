@@ -137,6 +137,47 @@ defmodule Sagents.AgentServerStopMidTurnTest do
            ]
   end
 
+  # A server that crashes while it handles the end of a turn has already taken
+  # the task's messages, so none is left to tell it that the task is gone.
+  describe "a server that crashes after its turn has ended" do
+    setup do
+      %{turn_shutdown_timeout: 10_000}
+    end
+
+    @tag capture_log: true
+    test "does not wait when saving fails during a cancel", %{turn_shutdown_timeout: timeout} do
+      {agent_id, server, _task} = start_turn(timeout)
+      fail_persist(:on_cancel)
+      ref = Process.monitor(server)
+
+      # The caller learns that the server failed, not that it is still working.
+      assert {:error, {:outcome_unknown, _reason}} = AgentServer.cancel(agent_id)
+      assert_receive {:DOWN, ^ref, :process, ^server, {%RuntimeError{}, _stack}}, 2_000
+    end
+
+    @tag capture_log: true
+    test "does not wait when saving fails as the turn completes", %{
+      turn_shutdown_timeout: timeout
+    } do
+      {_agent_id, server, task} = start_turn(timeout)
+      fail_persist(:on_completion)
+      ref = Process.monitor(server)
+
+      send(task, :continue)
+      assert_receive {:model_called, ^task}, 2_000
+      send(task, :continue)
+
+      assert_receive {:DOWN, ^ref, :process, ^server, {%RuntimeError{}, _stack}}, 2_000
+    end
+  end
+
+  defp fail_persist(lifecycle) do
+    stub(TestAgentPersistence, :persist_state, fn
+      _scope, _data, %{lifecycle: ^lifecycle} -> raise "the database is unavailable"
+      _scope, _data, _context -> :ok
+    end)
+  end
+
   test "stopping through the supervisor persists the same messages" do
     {agent_id, server, task} = start_turn(50)
     finish_tool_call(server, task)

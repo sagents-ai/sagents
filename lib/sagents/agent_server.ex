@@ -3279,21 +3279,33 @@ defmodule Sagents.AgentServer do
 
   # Wait for an active Task to complete, with a timeout. Returns the task's
   # result when it finished.
-  defp wait_for_task_completion(%Task{ref: ref}, max_wait_ms) do
-    receive do
-      {^ref, result} ->
-        # Task completed, clean up the DOWN message
-        Process.demonitor(ref, [:flush])
-        {:ok, result}
+  #
+  # A server that crashed while handling the end of the turn has already taken
+  # the task's messages, and nothing more will arrive for `ref`. The monitor
+  # made here reports a task that is gone, so there is no wait for it. A result
+  # still in the mailbox is found first, because the task sent it before it
+  # exited.
+  defp wait_for_task_completion(%Task{ref: ref, pid: pid}, max_wait_ms) do
+    monitor = Process.monitor(pid)
 
-      {:DOWN, ^ref, :process, _pid, _reason} ->
-        # Task process died
-        :none
-    after
-      max_wait_ms ->
-        Logger.warning("Timed out waiting for active task during shutdown")
-        :none
-    end
+    result =
+      receive do
+        {^ref, result} ->
+          # Task completed, clean up the DOWN message
+          Process.demonitor(ref, [:flush])
+          {:ok, result}
+
+        {:DOWN, down_ref, :process, _pid, _reason} when down_ref in [ref, monitor] ->
+          # Task process died
+          :none
+      after
+        max_wait_ms ->
+          Logger.warning("Timed out waiting for active task during shutdown")
+          :none
+      end
+
+    Process.demonitor(monitor, [:flush])
+    result
   end
 
   # End a turn that did not finish while the server waited for it. A server that

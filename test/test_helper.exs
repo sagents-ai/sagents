@@ -21,6 +21,7 @@ Mimic.copy(Sagents.ProcessSupervisor)
 Mimic.copy(Sagents.ProcessRegistry)
 Mimic.copy(Sagents.AgentSupervisor)
 Mimic.copy(Horde.Cluster)
+Mimic.copy(Sagents.TestAgentPersistence)
 
 # Start a shared PubSub for tests
 {:ok, _pid} = Phoenix.PubSub.Supervisor.start_link(name: :test_pubsub)
