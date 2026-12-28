@@ -484,6 +484,8 @@ defmodule Sagents.Session do
   what it finished by then. A turn that takes longer is ended, along with its
   sub-agents. To end the turn without the wait, call
   `Sagents.AgentServer.cancel/1` first.
+
+  The conversation can start an agent again as soon as this returns.
   """
   @spec stop(config(), conversation_id :: term()) ::
           {:ok, :stopped | :not_running} | {:error, :registry_unavailable}

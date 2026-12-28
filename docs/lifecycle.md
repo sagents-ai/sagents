@@ -268,6 +268,9 @@ what it finished by then. A turn that takes longer is ended, along with its
 sub-agents. To end the turn without the wait, [cancel it](#cancel-execution)
 before stopping.
 
+The agent's whole process tree is gone when `stop/1` returns, so the agent can be
+started again straight away.
+
 ### Cancel Execution
 
 ```elixir
