@@ -276,6 +276,18 @@ option list, and [Viewing several conversations from one
 process](#viewing-several-conversations-from-one-process) for why a
 multi-subscription host needs one.
 
+A process that shows one agent at a time also needs the tag when it moves to
+another agent. A few events of the previous agent can already be in its mailbox
+when it unsubscribes, and only the tag tells them apart. With `tagged: true`, a
+LiveView drops them with one clause above its other `{:agent, _, _}` clauses:
+
+```elixir
+def handle_info({:agent, agent_id, _event}, %{assigns: %{agent_id: current}} = socket)
+    when agent_id != current do
+  {:noreply, socket}
+end
+```
+
 The event payloads below are written in the bare form. A tagged subscription
 sees the same payloads with the tag inserted after `:agent`.
 

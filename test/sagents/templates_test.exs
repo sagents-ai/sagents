@@ -79,6 +79,15 @@ defmodule Sagents.TemplatesTest do
       refute source =~ "handle_info({:agent, {:status_changed"
     end
 
+    test "the examples drop another agent's events before handling any", %{source: source} do
+      # Clauses match in order, so the drop clause only works above the others.
+      [before_handlers, _rest] =
+        String.split(source, "def handle_info({:agent, _agent_id, ", parts: 2)
+
+      assert before_handlers =~ "def handle_info({:agent, agent_id, _event}"
+      assert before_handlers =~ "when agent_id != current do"
+    end
+
     test "guards the conversation-load path on registry availability", %{source: source} do
       # AgentServer.get_status/1 raises Sagents.RegistryUnavailableError on a
       # draining node, past both its own `catch :exit` and this function's
