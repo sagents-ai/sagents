@@ -72,6 +72,45 @@ defmodule Sagents.StopThenStartTest do
     end
   end
 
+  # The supervisor outlives its server for a moment during every stop. Stopping
+  # only the server holds that moment open.
+  describe "a start that finds a supervisor whose server has stopped" do
+    setup :start_agent
+
+    setup ctx do
+      :ok = GenServer.stop(AgentServer.get_name(ctx.agent_id))
+    end
+
+    test "starts the agent again once that supervisor is gone", ctx do
+      test_pid = self()
+
+      start =
+        Task.async(fn ->
+          send(test_pid, :starting)
+          AgentsDynamicSupervisor.start_agent_sync(ctx.opts)
+        end)
+
+      assert_receive :starting
+
+      # Still waiting: the supervisor it found is there, with no server.
+      refute Task.yield(start, 100)
+      :ok = Supervisor.stop(ctx.supervisor, :normal)
+
+      assert {:ok, supervisor} = Task.await(start)
+      assert supervisor != ctx.supervisor
+      assert {:ok, _server} = AgentServer.fetch_pid(ctx.agent_id)
+    end
+
+    test "gives up after the startup timeout when the supervisor stays", ctx do
+      opts = Keyword.put(ctx.opts, :startup_timeout, 200)
+
+      {elapsed_us, result} = :timer.tc(fn -> AgentsDynamicSupervisor.start_agent_sync(opts) end)
+
+      assert {:error, :timeout_waiting_for_agent} = result
+      assert elapsed_us >= 200_000
+    end
+  end
+
   describe "an agent started another way" do
     test "stays stopped under an application's own supervisor", ctx do
       child = {AgentSupervisor, agent: ctx.agent, name: AgentSupervisor.get_name(ctx.agent_id)}

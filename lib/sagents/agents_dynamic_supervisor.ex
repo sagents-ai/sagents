@@ -37,6 +37,9 @@ defmodule Sagents.AgentsDynamicSupervisor do
   alias Sagents.AgentServer
   alias Sagents.AgentSupervisor
 
+  # Milliseconds before the first check that an agent is ready. Doubles each time.
+  @initial_poll_delay 10
+
   # ============================================================================
   # Public API
   # ============================================================================
@@ -199,6 +202,12 @@ defmodule Sagents.AgentsDynamicSupervisor do
   registration (e.g. a concurrent start that won) still surfaces correctly as
   `{:ok, pid, :already_started}` from `start_agent/1`.
 
+  ## Starting an agent that is being stopped
+
+  The agent found by a start can be on its way down, stopped by another caller
+  or by its inactivity timeout. When its supervisor goes away before its
+  `AgentServer` is ready, the agent is started again, within `:startup_timeout`.
+
   ## Examples
 
       {:ok, agent_sup_pid} = AgentsDynamicSupervisor.start_agent_sync(
@@ -215,16 +224,24 @@ defmodule Sagents.AgentsDynamicSupervisor do
     retries = Keyword.get(opts, :registration_retries, 1)
     agent_id = Keyword.fetch!(opts, :agent_id)
 
-    do_start_agent_sync(opts, agent_id, startup_timeout, retries)
+    do_start_agent_sync(opts, agent_id, startup_timeout, retries, deadline_in(startup_timeout))
   end
 
-  defp do_start_agent_sync(opts, agent_id, startup_timeout, retries_left) do
+  # `deadline` limits how long this keeps finding supervisors that go away. An
+  # agent this call starts itself gets the whole `startup_timeout` to appear.
+  defp do_start_agent_sync(opts, agent_id, startup_timeout, retries_left, deadline) do
     case start_agent(opts) do
       {:ok, sup_pid} ->
-        await_agent_server(agent_id, sup_pid, startup_timeout)
+        await_agent_server(agent_id, sup_pid, deadline_in(startup_timeout))
 
       {:ok, sup_pid, :already_started} ->
-        await_agent_server(agent_id, sup_pid, startup_timeout)
+        case await_existing_agent(agent_id, sup_pid, deadline) do
+          {:error, :supervisor_down} ->
+            do_start_agent_sync(opts, agent_id, startup_timeout, retries_left, deadline)
+
+          result ->
+            result
+        end
 
       {:error, reason} = error ->
         if retries_left > 0 and registration_timeout?(reason) do
@@ -236,7 +253,16 @@ defmodule Sagents.AgentsDynamicSupervisor do
           )
 
           Process.sleep(backoff)
-          do_start_agent_sync(opts, agent_id, startup_timeout, retries_left - 1)
+
+          # A registration can use up the whole timeout before it fails, so the
+          # retry gets a deadline of its own.
+          do_start_agent_sync(
+            opts,
+            agent_id,
+            startup_timeout,
+            retries_left - 1,
+            deadline_in(startup_timeout)
+          )
         else
           error
         end
@@ -390,11 +416,27 @@ defmodule Sagents.AgentsDynamicSupervisor do
 
   defp registration_timeout?(_reason), do: false
 
-  defp await_agent_server(agent_id, sup_pid, startup_timeout) do
-    case wait_for_agent_ready(agent_id, startup_timeout) do
+  defp deadline_in(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  defp await_agent_server(agent_id, sup_pid, deadline, monitor \\ nil) do
+    case wait_for_agent_ready(agent_id, deadline, monitor, @initial_poll_delay) do
       :ok -> {:ok, sup_pid}
       {:error, _reason} = error -> error
     end
+  end
+
+  # As `await_agent_server/3`, but answers `{:error, :supervisor_down}` when the
+  # supervisor goes away first.
+  defp await_existing_agent(agent_id, sup_pid, deadline) do
+    monitor = Process.monitor(sup_pid)
+    result = await_agent_server(agent_id, sup_pid, deadline, monitor)
+    Process.demonitor(monitor, [:flush])
+
+    # Under Horde the registry can name the dead supervisor a little longer, and
+    # the next start would find it again.
+    if result == {:error, :supervisor_down}, do: Process.sleep(@initial_poll_delay)
+
+    result
   end
 
   # Waits on the AgentServer's own registration, which is the key every caller
@@ -407,27 +449,15 @@ defmodule Sagents.AgentsDynamicSupervisor do
   # gets `:agent_not_running` from the very next lookup. The two keys are
   # written to the registry at different moments, so under Horde they also reach
   # another node's replica at different moments.
-  defp wait_for_agent_ready(agent_id, timeout) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_agent_ready(agent_id, deadline, 10)
-  end
-
-  defp do_wait_for_agent_ready(agent_id, deadline, delay) do
+  defp wait_for_agent_ready(agent_id, deadline, monitor, delay) do
     case AgentServer.fetch_pid(agent_id) do
-      {:ok, _pid} ->
-        :ok
+      {:ok, pid} ->
+        if exited?(pid),
+          do: poll_agent_ready(agent_id, deadline, monitor, delay),
+          else: :ok
 
       {:error, :not_running} ->
-        now = System.monotonic_time(:millisecond)
-
-        if now < deadline do
-          Process.sleep(delay)
-          # Exponential backoff with max 100ms
-          next_delay = min(delay * 2, 100)
-          do_wait_for_agent_ready(agent_id, deadline, next_delay)
-        else
-          {:error, :timeout_waiting_for_agent}
-        end
+        poll_agent_ready(agent_id, deadline, monitor, delay)
 
       {:error, :registry_unavailable} = error ->
         # The node started shutting down mid-start. Polling cannot succeed
@@ -435,4 +465,21 @@ defmodule Sagents.AgentsDynamicSupervisor do
         error
     end
   end
+
+  defp poll_agent_ready(agent_id, deadline, monitor, delay) do
+    if System.monotonic_time(:millisecond) < deadline do
+      receive do
+        {:DOWN, ^monitor, :process, _pid, _reason} -> {:error, :supervisor_down}
+      after
+        # Exponential backoff with max 100ms
+        delay -> wait_for_agent_ready(agent_id, deadline, monitor, min(delay * 2, 100))
+      end
+    else
+      {:error, :timeout_waiting_for_agent}
+    end
+  end
+
+  # A name can stay registered for a moment after its process has exited. This
+  # can only be checked for a process on this node.
+  defp exited?(pid), do: node(pid) == node() and not Process.alive?(pid)
 end
