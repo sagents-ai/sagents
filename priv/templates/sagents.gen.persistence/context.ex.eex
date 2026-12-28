@@ -117,6 +117,22 @@ defmodule <%= @context_module %> do
     |> Repo.all()
   end
 
+  @doc """
+  Returns those of `conversation_ids` that belong to the given scope.
+
+  For a caller that starts from ids found elsewhere, such as the conversations
+  whose agents are running. Its cost follows the number of ids passed in, not the
+  number of conversations the scope has. The order is not kept.
+  """
+  def filter_conversation_ids(%Scope{} = scope, conversation_ids)
+      when is_list(conversation_ids) do
+    Conversation
+    |> scope_query(scope)
+    |> where([c], c.id in ^conversation_ids)
+    |> select([c], c.id)
+    |> Repo.all()
+  end
+
   def update_conversation(%Conversation{} = conversation, attrs) do
     conversation
     |> Conversation.changeset(attrs)

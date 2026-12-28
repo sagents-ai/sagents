@@ -318,24 +318,53 @@ Bulk deletes, such as a cleanup job or deleting a user's account, need the same
 call for each conversation. So does deleting whatever owns conversations, such as
 a project: its code never mentions them, because a database cascade removes them.
 Where there is code that starts the delete, end the agents there first, including
-those of archived conversations:
+those of archived conversations.
+
+Start from the agents that are running, not from the project's conversations. The
+conversations can go back years, and nearly all of them have no agent:
 
 ```elixir
+# Coordinator
 def end_project_sessions(project_id) do
-  project_id
-  |> Conversations.list_project_conversation_ids()
-  |> Enum.reduce_while(:ok, fn conversation_id, :ok ->
-    case end_conversation_session(conversation_id) do
-      :ok -> {:cont, :ok}
-      {:error, _reason} = error -> {:halt, error}
-    end
-  end)
+  with {:ok, running_ids} <- running_conversation_ids() do
+    running_ids
+    |> Conversations.filter_project_conversation_ids(project_id)
+    |> Enum.reduce_while(:ok, fn conversation_id, :ok ->
+      case end_conversation_session(conversation_id) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+end
+
+# The inverse of `conversation_agent_id/1`. `list_running_agents/0` raises on a
+# node that is shutting down, because a short list would read as a real answer.
+defp running_conversation_ids do
+  ids =
+    for "conversation-" <> id <- Sagents.AgentServer.list_running_agents(),
+        {:ok, conversation_id} <- [Ecto.UUID.cast(id)],
+        do: conversation_id
+
+  {:ok, ids}
+rescue
+  Sagents.RegistryUnavailableError -> {:error, :registry_unavailable}
+end
+
+# Conversations context
+def filter_project_conversation_ids(conversation_ids, project_id) do
+  Conversation
+  |> where([c], c.id in ^conversation_ids and c.project_id == ^project_id)
+  |> select([c], c.id)
+  |> Repo.all()
 end
 ```
 
-A conversation with no agent running costs two registry lookups, so there is no
-need to find the running ones first. Tell the user about any delete with no code
-to add this to.
+This assumes the generated `"conversation-<id>"` agent ids and UUID primary keys.
+With integer ids, use `Integer.parse/1` in place of the cast. If you customized
+`conversation_agent_id/1`, change the pattern to match it.
+
+Tell the user about any delete with no code to add this to.
 
 ### 5. Update the generated module docs
 
@@ -440,7 +469,9 @@ upgrade took effect.
 - Deleting one conversation leaves the agent of another running.
 - A user cannot end the agent of a conversation that is not theirs.
 - If the agent cannot be ended, nothing is deleted. Stub `stop_agent/1` to return
-  `{:error, :registry_unavailable}`.
+  `{:error, :registry_unavailable}`. For a delete that starts from the running
+  agents, stub `AgentServer.list_running_agents/0` to raise
+  `Sagents.RegistryUnavailableError` as well.
 
 The agent does not have to come from your factory. A bare one, started under the
 conversation's agent id and with no persistence, is enough, and it makes no

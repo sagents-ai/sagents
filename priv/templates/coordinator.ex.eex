@@ -221,6 +221,34 @@ defmodule <%= module %> do
   end
 
   @doc """
+  End the agents of every conversation in `scope`, as
+  `end_conversation_session/1` does for one.
+
+  For deleting whatever owns the conversations, such as a user's account. Call it
+  before the delete, because a database cascade removes the conversations without
+  stopping their agents. Pass the owner's scope, not that of an admin who is
+  deleting the account.
+
+  It starts from the agents that are running, so an owner with years of
+  conversations costs no more than one with a few.
+
+  Returns `:ok` when all of them have ended. On `{:error, reason}` some may still
+  be running, so do not delete. Calling it again is safe.
+  """
+  def end_all_conversation_sessions(scope) do
+    with {:ok, running_ids} <- running_conversation_ids() do
+      scope
+      |> <%= conversations_module %>.filter_conversation_ids(running_ids)
+      |> Enum.reduce_while(:ok, fn conversation_id, :ok ->
+        case end_conversation_session(conversation_id) do
+          :ok -> {:cont, :ok}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  @doc """
   Whether an agent session is currently running for `conversation_id`.
   **Raises on a node whose registry is unavailable.**
 
@@ -252,7 +280,8 @@ defmodule <%= module %> do
   @doc """
   Maps a conversation ID to an agent ID.
 
-  Customize to change the mapping strategy:
+  Customize to change the mapping strategy, and change
+  `running_conversation_ids/0` below to match:
 
       # User-centric agents (one agent per user)
       def conversation_agent_id(conversation_id) do
@@ -267,6 +296,23 @@ defmodule <%= module %> do
   """
   def conversation_agent_id(conversation_id) do
     "conversation-#{conversation_id}"
+  end
+
+  # The conversations whose agents are running, on any node. This is the inverse
+  # of `conversation_agent_id/1`: change the two together. An id that does not
+  # have this shape belongs to some other kind of agent and is left out.
+  #
+  # `list_running_agents/0` raises on a node that is shutting down, because a
+  # short list would read as a real answer.
+  defp running_conversation_ids do
+    ids =
+      for "conversation-" <> id <- Sagents.AgentServer.list_running_agents(),
+          {:ok, conversation_id} <- [Ecto.UUID.cast(id)],
+          do: conversation_id
+
+    {:ok, ids}
+  rescue
+    Sagents.RegistryUnavailableError -> {:error, :registry_unavailable}
   end
 
   # ===========================================================================
