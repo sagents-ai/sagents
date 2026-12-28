@@ -191,6 +191,34 @@ defmodule <%= module %> do
     do: Sagents.Session.stop(@config, conversation_id)
 
   @doc """
+  End a conversation's agent for good, including a turn that is running.
+
+  For a conversation that is about to be deleted. The turn is cancelled first,
+  so this does not wait for it to finish the way `stop_conversation_session/1`
+  does. The agent's whole process tree is then stopped, on whichever node it
+  runs.
+
+  Call it before deleting the conversation. The agent saves its state as it
+  stops, and that needs the conversation's row. Check that the user may delete
+  the conversation before calling this: it does no authorization.
+
+  Returns `:ok` when no agent is left running, which includes when none was.
+  """
+  def end_conversation_session(conversation_id) do
+    agent_id = conversation_agent_id(conversation_id)
+
+    # An error here means there is no turn to cancel, or the agent did not
+    # answer. Stopping it covers both.
+    _result = Sagents.AgentServer.cancel(agent_id)
+
+    case Sagents.AgentsDynamicSupervisor.stop_agent(agent_id) do
+      :ok -> :ok
+      {:error, :not_found} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
   Whether an agent session is currently running for `conversation_id`.
   **Raises on a node whose registry is unavailable.**
 

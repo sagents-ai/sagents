@@ -330,6 +330,14 @@ defmodule Sagents.TemplatesTest do
       assert length(String.split(source, "++ @subscribe_opts")) - 1 == 3
     end
 
+    test "ends a conversation's agent without waiting for its turn", %{source: source} do
+      # `stop_agent/2` waits for a running turn, so the cancel has to be first.
+      [_before, body] = String.split(source, "def end_conversation_session(", parts: 2)
+      [before_stop, _rest] = String.split(body, "AgentsDynamicSupervisor.stop_agent(", parts: 2)
+
+      assert before_stop =~ "Sagents.AgentServer.cancel(agent_id)"
+    end
+
     test "declares the viewer-presence contract it implements", %{source: source} do
       # A host that renames or drops one of these gets a compile warning rather
       # than an UndefinedFunctionError the next time someone switches threads.
