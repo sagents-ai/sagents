@@ -567,7 +567,7 @@ reachable.
 
 Lookups report this as `{:error, :registry_unavailable}` or raise
 `Sagents.RegistryUnavailableError` rather than answering with a plausible
-default — see [A lookup has three outcomes](#a-lookup-has-three-outcomes-not-two).
+default — see [A lookup has three outcomes](#a-lookup-has-three-outcomes).
 It is not a race to retry through: on the affected node *every* call fails
 identically until the BEAM exits, so recovery has to come from the request
 landing on a different node.
