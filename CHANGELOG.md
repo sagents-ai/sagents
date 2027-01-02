@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.24.2
+
+**Safety fix: upgrade if you use `interrupt_on`.** In some setups the option was ignored with no error or log message, and tools that should have waited for human approval ran without it. `interrupt_on` now applies however the middleware stack is built, and conflicting approval rules are an error.
+
+**No API changes.** Some agents will behave differently, because approval rules that were ignored now take effect.
+
+### Upgrading from v0.24.1 - v0.24.2
+
+Agents from the generated factory are not affected, unless you changed how it adds `HumanInTheLoop`.
+
+- **Check** each `Agent.new/2` call that passes both `interrupt_on` and `replace_default_middleware: true`. If `HumanInTheLoop` was not also in `:middleware`, the named tools ran without approval. They now pause, so the app must be able to show an approval and resume the agent.
+- **Check** for approval rules given in two places: `interrupt_on` and a `HumanInTheLoop` entry in `:middleware`, or two such entries. This includes a `SubAgent.Config`. If the rules differ, building the agent now fails with an error that names the tools. Put all the rules in one place.
+- **Check** the order if you list `HumanInTheLoop` in `:middleware` yourself. It must come after `AskUserQuestion` and any other middleware that pauses for the user. `interrupt_on` does this for you.
+
+### Changed
+- `Agent.new/2` returns an error on `:middleware` when `HumanInTheLoop` entries that can be active together have different rules. Entries with the same rules are reduced to one. https://github.com/sagents-ai/sagents/pull/287
+- `interrupt_on` puts `HumanInTheLoop` after the caller's `:middleware` on the default stack, where it used to come before. https://github.com/sagents-ai/sagents/pull/287
+- The README Quick Start uses `interrupt_on`, and requires approval for `create_file`. It named `write_file`, which the FileSystem middleware does not provide, so **check** your own rules if you copied it. https://github.com/sagents-ai/sagents/pull/287
+
+### Fixed
+- `interrupt_on` was ignored with `replace_default_middleware: true`, so the named tools ran without approval. https://github.com/sagents-ai/sagents/pull/287
+- When approval rules were given in two places, only the first were applied, and tools named only in the second ran without approval. A `SubAgent.Config` with both `interrupt_on` and a listed `HumanInTheLoop` had the same fault. https://github.com/sagents-ai/sagents/pull/287
+- With `interrupt_on` on the default stack and `AskUserQuestion` in `:middleware`, approving a tool call made alongside a question ran the tool, then returned an error, and the question was never asked. https://github.com/sagents-ai/sagents/pull/287
+
 ## v0.24.1
 
 The generated coordinator can end every running agent in a scope before the conversations' owner, such as a user's account, is deleted. It starts from the agents that are running, so an owner with years of conversations costs no more than one with a few.
