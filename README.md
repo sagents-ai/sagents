@@ -846,6 +846,8 @@ See [Conversations Architecture](docs/conversations_architecture.md) for the com
 - [Observability](docs/observability.md) - Middleware-based callbacks for OpenTelemetry, metrics, and logging
 - [State Persistence](docs/persistence.md) - Saving and restoring conversations
 - [Middleware Messaging](docs/middleware_messaging.md) - Async messaging between middleware and AgentServer
+- [Slash Commands and Skills](docs/slash_commands.md) - Designing commands that users or the model can start, and matching them to tools and modes
+- [@-Mentions](docs/mentions.md) - Letting users reference documents and records in a message, from the editor to the model
 - [Architecture Overview](docs/architecture.md) - System design and data flow
 
 ## Development
