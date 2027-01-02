@@ -644,7 +644,11 @@ This "sandwich" pattern means:
 
 During `handle_resume`, HITL executes all tool calls from the interrupted assistant message -- including auto-approved tools from other middleware. If an auto-approved tool produces its own interrupt (e.g., `ask_user`), HITL detects it and returns `{:cont}` with the new interrupt_data on state. The resume cycle then re-scans the middleware stack so the owning middleware can claim it.
 
-`HumanInTheLoop.maybe_append/2` enforces this by always appending to the end of the middleware list. All interrupt-producing middleware (like AskUserQuestion or custom interrupt middleware) should be positioned before HITL in the stack.
+Middleware placed after HITL sees the new interrupt before that re-scan, together with the approval decisions, and takes them for an answer to its own interrupt. The resume then fails after the approved tools have run.
+
+The `:interrupt_on` option of `Agent.new/2` always puts HITL last, whether the default middleware is kept or replaced. `HumanInTheLoop.maybe_append/2` appends to the list it is given, so call it last. All interrupt-producing middleware (like AskUserQuestion or custom interrupt middleware) should be positioned before HITL in the stack.
+
+Give the approval rules in one place. `Agent.new/2` returns an error when `:interrupt_on` and a listed `HumanInTheLoop`, or two listed ones, hold different rules.
 
 ## Broadcasting Events
 

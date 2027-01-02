@@ -245,7 +245,8 @@ defmodule Sagents.Agent do
   - `:filesystem_opts` - Options for Filesystem middleware
   - `:summarization_opts` - Options for Summarization middleware (e.g., `[max_tokens_before_summary: 150_000, messages_to_keep: 8]`)
   - `:subagent_opts` - Options for SubAgent middleware
-  - `:interrupt_on` - Map of tool names to interrupt configuration (default: nil)
+  - `:interrupt_on` - Map of tool names to interrupt configuration. Applies whether or not the
+    default middleware is replaced (default: nil)
 
   Options belong in the second argument, not the attributes map. `Ecto.Changeset.cast/3`
   drops keys it does not recognize, so an option placed among the attributes would be
@@ -274,6 +275,14 @@ defmodule Sagents.Agent do
           allowed_decisions: [:approve, :edit, :reject]
         }
       }
+
+  The option adds `Sagents.Middleware.HumanInTheLoop` as the last middleware, after the
+  default stack and after everything in `:middleware`. With `replace_default_middleware: true`
+  it is added to the end of the provided list.
+
+  Give the rules in one place: this option, or a `HumanInTheLoop` entry in `:middleware`. The
+  same rules in both are accepted and leave one entry, in last position. Different rules
+  return an error on `:middleware`, since only one set of rules can gate the agent's tools.
 
   ## Examples
 
@@ -446,17 +455,22 @@ defmodule Sagents.Agent do
     agent_id = get_field(changeset, :agent_id)
     filesystem_scope = get_field(changeset, :filesystem_scope)
 
+    # `:interrupt_on` is applied to the finished list, so it is left out of the
+    # default stack here.
+    {interrupt_on, default_opts} = Keyword.pop(opts, :interrupt_on)
+
     middleware_list =
       case replace_defaults do
         false ->
           # Append user middleware to defaults (inject agent_id, model, and filesystem_scope)
-          build_default_middleware(model, agent_id, opts) ++
+          build_default_middleware(model, agent_id, default_opts) ++
             inject_agent_context(user_middleware, agent_id, model, filesystem_scope)
 
         true ->
           # Use only user-provided middleware (inject agent_id, model, and filesystem_scope)
           inject_agent_context(user_middleware, agent_id, model, filesystem_scope)
       end
+      |> HumanInTheLoop.maybe_append(interrupt_on)
 
     # A `Sagents.Middleware.AbilitySetSwitcher` entry contributes its sets'
     # middleware at its own position, each tagged with the sets it belongs to.
@@ -466,8 +480,9 @@ defmodule Sagents.Agent do
     end
 
     with {:ok, tagged_list} <- AbilitySets.expand(middleware_list, inject),
-         {:ok, initialized} <- initialize_middleware_list(tagged_list) do
-      put_change(changeset, :middleware, initialized)
+         {:ok, initialized} <- initialize_middleware_list(tagged_list),
+         {:ok, settled} <- HumanInTheLoop.settle_entries(initialized) do
+      put_change(changeset, :middleware, settled)
     else
       {:error, reason} ->
         Logger.error("Middleware initialization failed: #{reason}")
@@ -537,7 +552,7 @@ defmodule Sagents.Agent do
         model,
         "agent-123",
         filesystem_opts: [long_term_memory: true],
-        interrupt_on: %{"write_file" => true}
+        interrupt_on: %{"create_file" => true}
       )
   """
   def build_default_middleware(model, agent_id, opts \\ []) do

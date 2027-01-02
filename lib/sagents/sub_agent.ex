@@ -1516,12 +1516,6 @@ defmodule Sagents.SubAgent do
     # Build middleware stack (filters out SubAgent middleware)
     middleware = subagent_middleware_stack(default_middleware, config.middleware)
 
-    # Append HITL middleware if interrupt_on is configured on this sub-agent.
-    # This must be done explicitly because replace_default_middleware: true
-    # skips build_default_middleware where HITL would normally be added.
-    middleware =
-      Sagents.Middleware.HumanInTheLoop.maybe_append(middleware, config.interrupt_on)
-
     base_system_prompt = compose_child_system_prompt(config)
 
     # Create the agent with explicit middleware (replace defaults to avoid duplication)
@@ -1536,7 +1530,8 @@ defmodule Sagents.SubAgent do
         max_refusal_count: config.max_refusal_count,
         system_prompt_cache_control: config.system_prompt_cache_control
       },
-      replace_default_middleware: true
+      replace_default_middleware: true,
+      interrupt_on: config.interrupt_on
     )
   end
 
