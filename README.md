@@ -105,26 +105,22 @@ For detailed configuration options, start here [LangChain documentation](https:/
 
 ```elixir
 alias Sagents.{Agent, AgentServer, State}
-alias Sagents.Middleware.{TodoList, FileSystem, HumanInTheLoop}
 alias LangChain.ChatModels.ChatAnthropic
 alias LangChain.Message
 
-# Create agent with middleware capabilities
-{:ok, agent} = Agent.new(%{
-  agent_id: "my-agent-1",
-  model: ChatAnthropic.new!(%{model: "claude-sonnet-4-5-20250929"}),
-  base_system_prompt: "You are a helpful coding assistant.",
-  middleware: [
-    TodoList,
-    FileSystem,
-    {HumanInTheLoop, [
-      interrupt_on: %{
-        "write_file" => true,
-        "delete_file" => true
-      }
-    ]}
-  ]
-})
+# Create an agent with the default middleware (TodoList, FileSystem, and more).
+# `interrupt_on` names the tools that need human approval.
+{:ok, agent} = Agent.new(
+  %{
+    agent_id: "my-agent-1",
+    model: ChatAnthropic.new!(%{model: "claude-sonnet-4-5-20250929"}),
+    base_system_prompt: "You are a helpful coding assistant."
+  },
+  interrupt_on: %{
+    "create_file" => true,
+    "delete_file" => true
+  }
+)
 ```
 
 ### 2. Start the AgentServer
@@ -289,13 +285,13 @@ SubAgents also respect HITL permissions - if a SubAgent attempts a protected ope
 
 ### Human-In-The-Loop Middleware
 
-Configure which tools require human approval:
+Configure which tools require human approval with the `:interrupt_on` option. It applies to the default middleware stack and to one you supply with `replace_default_middleware: true`:
 
 ```elixir
-{HumanInTheLoop, [
+Agent.new(%{model: model},
   interrupt_on: %{
     # Simple boolean
-    "write_file" => true,
+    "create_file" => true,
     "delete_file" => true,
 
     # Advanced: customize allowed decisions
@@ -303,8 +299,10 @@ Configure which tools require human approval:
       allowed_decisions: [:approve, :reject]  # No edit option
     }
   }
-]}
+)
 ```
+
+You can list `{HumanInTheLoop, interrupt_on: %{...}}` in `:middleware` instead, as the last entry. Use one or the other: different rules in both places are an error.
 
 Decision types:
 - `:approve` - Execute with original arguments

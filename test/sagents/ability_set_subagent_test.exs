@@ -55,27 +55,19 @@ defmodule Sagents.AbilitySetSubAgentTest do
       }
     }
 
-    # `interrupt_on` appends HumanInTheLoop only to the default stack, so a
-    # replaced stack lists it itself.
-    hitl =
-      case Keyword.get(opts, :interrupt_on) do
-        nil -> []
-        interrupt_on -> [{Sagents.Middleware.HumanInTheLoop, interrupt_on: interrupt_on}]
-      end
-
     Agent.new!(
       %{
         agent_id: agent_id,
         model: model(),
         base_system_prompt: "You are the IT operations assistant.",
-        middleware:
-          [
-            mw("rail_mw", ["whoami"], "Rail fragment."),
-            {SubAgentMiddleware, [model: model(), subagents: Keyword.get(opts, :subagents, [])]},
-            {AbilitySetSwitcher, sets: sets}
-          ] ++ hitl
+        middleware: [
+          mw("rail_mw", ["whoami"], "Rail fragment."),
+          {SubAgentMiddleware, [model: model(), subagents: Keyword.get(opts, :subagents, [])]},
+          {AbilitySetSwitcher, sets: sets}
+        ]
       },
-      replace_default_middleware: true
+      replace_default_middleware: true,
+      interrupt_on: Keyword.get(opts, :interrupt_on)
     )
   end
 

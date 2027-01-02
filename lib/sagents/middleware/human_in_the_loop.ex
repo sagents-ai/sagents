@@ -96,7 +96,7 @@ defmodule Sagents.Middleware.HumanInTheLoop do
 
       # Create agent with HITL middleware
       {:ok, agent} = Agent.new(
-        model: model,
+        %{model: model},
         interrupt_on: %{
           "write_file" => true,
           "delete_file" => true
@@ -237,15 +237,18 @@ defmodule Sagents.Middleware.HumanInTheLoop do
   **HITL must be the last middleware in the stack.** This is required because
   during `handle_resume`, HITL executes ALL tool calls from the interrupted
   assistant message (auto-approving non-HITL tools). If an auto-approved tool
-  produces its own interrupt (e.g., `ask_user`), HITL detects this and hands off
-  via `{:cont}` so the owning middleware can claim it. Since the `handle_resume`
-  middleware cycle is single-pass, only middleware that comes AFTER HITL in the
-  stack will see the handoff. Placing interrupt-producing middleware before HITL
-  ensures they get a chance to claim interrupts discovered during HITL's tool
-  execution.
+  produces its own interrupt (e.g., `ask_user`), HITL puts it on the state and
+  returns `{:cont}`. The stack is then scanned again from the start with no
+  resume data, so the owning middleware can claim the interrupt.
 
-  `HumanInTheLoop.maybe_append/2` enforces this by always appending to the end
-  of the middleware list.
+  Middleware placed after HITL sees that new interrupt before the second scan,
+  together with the approval decisions, and takes the decisions for an answer
+  to its own interrupt. The resume then fails after the approved tools have run.
+
+  The `:interrupt_on` option of `Sagents.Agent.new/2` always puts HITL last.
+  `HumanInTheLoop.maybe_append/2` appends to the list it is given, so call it
+  after every other middleware is in the list. An entry listed by hand stays
+  where it is listed.
 
   Default stack position:
   1. TodoList
@@ -255,12 +258,24 @@ defmodule Sagents.Middleware.HumanInTheLoop do
   5. PatchToolCalls
   6. AskUserQuestion (or other interrupt-producing middleware)
   7. **HumanInTheLoop** ← Always last
+
+  ## One set of rules
+
+  An agent's tools are gated by one HITL entry, so the rules belong in one
+  place. `Sagents.Agent.new/2` reduces entries with the same rules to the last
+  one, and returns an error when their rules differ. This covers the
+  `:interrupt_on` option, entries in `:middleware`, and entries inside an
+  ability set (`Sagents.Middleware.AbilitySetSwitcher`), which are checked
+  together with the entries outside the sets. Two ability sets may hold
+  different rules, because only one set is active at a time. Rules held in a set
+  gate tools only while that set is active.
   """
 
   @behaviour Sagents.Middleware
 
   alias Sagents.Agent
   alias Sagents.AgentUtils
+  alias Sagents.MiddlewareEntry
   alias Sagents.State
   alias Sagents.AgentServer
   alias LangChain.Message
@@ -359,6 +374,69 @@ defmodule Sagents.Middleware.HumanInTheLoop do
 
   def maybe_append(middleware, interrupt_on) when is_map(interrupt_on) do
     middleware ++ [{__MODULE__, [interrupt_on: interrupt_on]}]
+  end
+
+  @doc false
+  # Leaves one entry to gate the agent's tools, or returns an error.
+  #
+  # Only the first entry in a chain's middleware is consulted before tools run
+  # (`Sagents.Mode.Steps.check_pre_tool_hitl/2`), so rules held only by another
+  # entry would not be applied. A chain carries the rails (entries outside every
+  # ability set) plus the active set's entries, and each such combination must
+  # agree on the rules. Entries are compared after `init/1`, which makes `true`
+  # equal to the configuration it stands for.
+  #
+  # Of several rails the last is kept, so that an entry added at the end of the
+  # stack stays last.
+  @spec settle_entries([MiddlewareEntry.t()]) ::
+          {:ok, [MiddlewareEntry.t()]} | {:error, String.t()}
+  def settle_entries(entries) do
+    hitl_entries = Enum.filter(entries, &hitl_entry?/1)
+    {rails, set_members} = Enum.split_with(hitl_entries, &is_nil(&1.ability_sets))
+    sets = set_members |> Enum.flat_map(& &1.ability_sets) |> Enum.uniq()
+
+    stacks = [rails | Enum.map(sets, &(rails ++ members_of(set_members, &1)))]
+
+    case Enum.flat_map(stacks, &conflicting_tools/1) do
+      [] -> {:ok, drop_repeated_rails(entries)}
+      tools -> {:error, conflict_message(tools)}
+    end
+  end
+
+  defp hitl_entry?(%MiddlewareEntry{module: module}), do: module == __MODULE__
+
+  defp members_of(set_members, set), do: Enum.filter(set_members, &(set in &1.ability_sets))
+
+  # The tools whose rule is not the same in every entry of one stack.
+  defp conflicting_tools(stack) do
+    rules = Enum.map(stack, & &1.config.interrupt_on)
+
+    rules
+    |> Enum.flat_map(&Map.keys/1)
+    |> Enum.uniq()
+    |> Enum.reject(fn tool ->
+      rules |> Enum.map(&Map.get(&1, tool)) |> Enum.uniq() |> length() == 1
+    end)
+  end
+
+  defp drop_repeated_rails(entries) do
+    rail? = &(hitl_entry?(&1) and is_nil(&1.ability_sets))
+    repeated = Enum.count(entries, rail?) - 1
+
+    {kept, _left} =
+      Enum.flat_map_reduce(entries, repeated, fn entry, left ->
+        if left > 0 and rail?.(entry), do: {[], left - 1}, else: {[entry], left}
+      end)
+
+    kept
+  end
+
+  defp conflict_message(tools) do
+    names = tools |> Enum.uniq() |> Enum.sort() |> Enum.map_join(", ", &inspect/1)
+
+    "HumanInTheLoop was given different approval rules in more than one place, for: #{names}. " <>
+      "Only one set of rules can gate an agent's tools. Put them all in the :interrupt_on " <>
+      "option, or all in one HumanInTheLoop entry in :middleware"
   end
 
   @impl true
