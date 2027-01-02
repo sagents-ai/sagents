@@ -70,7 +70,8 @@ defmodule Sagents.Middleware.Summarization do
   ## How It Works
 
   ### 1. Token Monitoring
-  Before each model call, counts total tokens in message history.
+  At the start of each run, counts total tokens in message history. Messages added
+  during the run, such as tool results, are counted at the start of the next one.
 
   ### 2. Threshold Check
   If tokens exceed threshold, triggers summarization.

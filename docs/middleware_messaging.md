@@ -21,7 +21,7 @@ The middleware messaging pattern allows:
 
 1. **External processes** (LiveViews, controllers) to send targeted updates to a specific middleware in a running AgentServer
 2. **Middleware** to spawn async tasks and receive results back via the same mechanism
-3. **State updates** in response to messages, which are then available to `before_model/2` on the next LLM call
+3. **State updates** in response to messages, which are then available to `before_model/2` on the next run
 4. **Broadcast updates** to subscribers (LiveViews, external clients)
 
 All messages are routed through `AgentServer.notify_middleware/3`, which delivers them to the target middleware's `handle_message/3` callback.
