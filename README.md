@@ -1,6 +1,8 @@
-# Sagents
+# ![Sagents logo, a robot with a long white beard](https://github.com/sagents-ai/sagents/blob/main/images/sagents-logo_40px.png?raw=true) Sagents
 
 > **Sage Agents** - Combining the wisdom of a [Sage](https://en.wikipedia.org/wiki/Sage_(philosophy)) with the power of LLM-based Agents
+
+<img src="https://github.com/sagents-ai/sagents/blob/main/images/sage-plus-agent.png?raw=true" width="640" alt="A wizard-like sage with a hat and beard, plus a robot agent, becomes the Sagents logo: a robot with the sage's beard">
 
 A sage is a person who has attained wisdom and is often characterized by sound judgment and deep understanding. Sagents brings this philosophy to AI agents: building systems that don't just execute tasks, but do so with thoughtful human oversight, efficient resource management, and extensible architecture.
 

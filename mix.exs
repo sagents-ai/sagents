@@ -112,6 +112,7 @@ defmodule Sagents.MixProject do
   defp docs do
     [
       main: "readme",
+      logo: "images/sagents-logo.png",
       extras: extras(),
       groups_for_extras: [
         Docs: Path.wildcard("docs/*.md")
