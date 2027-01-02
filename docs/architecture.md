@@ -153,6 +153,8 @@ Middleware is applied in order:
 
 This creates a "sandwich" pattern where early middleware wraps later middleware.
 
+Each hook runs once per run, not once per LLM call. See [Processing State](middleware.md#processing-state).
+
 ## Data Flow
 
 ### Message Execution Flow
@@ -185,25 +187,23 @@ User sends message
         │
         ▼
 ┌───────────────────────────────────────┐
-│  LLMChain.run (streaming)             │
-│  - Deltas → broadcast                 │
-│  - Tool calls → execute tools         │
-│  - Complete message → broadcast       │
+│  Call the LLM (streaming)             │ ◄──┐
+│  - Deltas → broadcast                 │    │
+│  - Complete message → broadcast       │    │
+└───────────────────────────────────────┘    │
+        │                                    │
+        ▼                                    │
+┌───────────────────────────────────────┐    │
+│  Did the LLM call tools?              │    │
+│  - HITL: Check for protected calls    │    │  ← May INTERRUPT here
+│  - Execute tools                      │    │
+│  - Yes: call the LLM again            │ ───┘
 └───────────────────────────────────────┘
-        │
+        │ No
         ▼
 ┌───────────────────────────────────────┐
 │  Middleware: after_model (reverse)    │
-│  - HITL: Check for protected calls    │  ← May INTERRUPT here
-│  - PatchToolCalls: No-op              │
-│  - Summarization: No-op               │
-│  - TodoList: Broadcast todos          │
-└───────────────────────────────────────┘
-        │
-        ▼
-┌───────────────────────────────────────┐
-│  Loop continues if needs_response?    │
-│  (agent made tool calls)              │
+│  Runs once, when the run finishes     │
 └───────────────────────────────────────┘
         │
         ▼
@@ -221,7 +221,7 @@ Agent makes protected tool call (e.g., write_file)
         │
         ▼
 ┌───────────────────────────────────────┐
-│  HITL Middleware: after_model         │
+│  HITL check, before any tool runs     │
 │  Detects protected tool call          │
 │  Returns {:interrupt, state, data}    │
 └───────────────────────────────────────┘

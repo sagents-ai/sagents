@@ -17,8 +17,8 @@ defmodule Sagents.Middleware do
   2. **Tool Collection** - `tools/1` provides tools to add to the agent
   3. **Prompt Assembly** - `system_prompt/1` contributes to the system prompt
   4. **Callback Collection** - `callbacks/1` provides LLM event handlers
-  5. **Before Model** - `before_model/2` preprocesses state before LLM call
-  6. **After Model** - `after_model/2` postprocesses state after LLM response
+  5. **Before Model** - `before_model/2` preprocesses state once, before a run's first LLM call
+  6. **After Model** - `after_model/2` postprocesses state once, after a run's final response
 
   ## Example
 
@@ -212,10 +212,16 @@ defmodule Sagents.Middleware do
   @callback tools(middleware_config) :: [LangChain.Function.t() | LangChain.NativeTool.t()]
 
   @doc """
-  Process state before it's sent to the LLM.
+  Process state before a run's first LLM call.
 
   Receives the current agent state and can modify messages, add context, or
   perform validation before the LLM is invoked.
+
+  Runs once per `Sagents.Agent.execute/3`, not once per LLM call: a run that uses
+  tools calls the LLM several times after this hook. `Sagents.Agent.resume/4`
+  starts a new run, so it runs again there. When a run switches ability sets, it
+  also runs for the middleware the new set adds. To act on every LLM call, use
+  `c:callbacks/1`.
 
   Defaults to `{:ok, state}` if not implemented.
 
@@ -236,6 +242,10 @@ defmodule Sagents.Middleware do
 
   Receives the state after the LLM has responded and can modify the response,
   extract information, or update state.
+
+  Runs once, when a run finishes: after the LLM's final response, and after any
+  tools the run used. It is not called for a run that interrupts, pauses or
+  fails. To act on every LLM call, use `c:callbacks/1`.
 
   Defaults to `{:ok, state}` if not implemented.
 
@@ -322,7 +332,7 @@ defmodule Sagents.Middleware do
 
   LiveViews, controllers, or other processes can send context updates to a
   running middleware. The middleware updates state metadata, which `before_model/2`
-  reads on the next LLM call.
+  reads on the next run.
 
       # In a LiveView — user switched to editing a different blog post
       AgentServer.notify_middleware(agent_id, MyApp.UserContext, {:post_changed, %{

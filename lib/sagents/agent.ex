@@ -710,8 +710,8 @@ defmodule Sagents.Agent do
 
   Applies middleware hooks in order:
   1. before_model hooks (in order)
-  2. LLM execution
-  3. after_model hooks (in reverse order)
+  2. LLM execution, which calls the LLM again after each batch of tools
+  3. after_model hooks (in reverse order), if the run finishes
 
   ## Options
 

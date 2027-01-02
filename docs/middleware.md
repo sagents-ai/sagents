@@ -231,13 +231,23 @@ end
 
 ## Processing State
 
+`before_model/2` and `after_model/2` wrap a **run**: one `Sagents.Agent.execute/3`, which often calls the LLM several times as the model uses tools. They do not wrap each LLM call.
+
+| When | `before_model/2` | `after_model/2` |
+|---|---|---|
+| A run with one LLM call, or many | Once, before the first call | Once, after the last response |
+| A run that interrupts or fails | Once | Not called |
+| Resuming after an interrupt | Once again, because a resume starts a new run | Once, if that run finishes |
+| The run switches ability sets | Once at the start, then once for each middleware the new set adds | Once, for the middleware active at the end |
+
+To act on every LLM call or tool execution, such as counting tokens, return handlers from `callbacks/1`. `:on_llm_token_usage`, `:on_message_processed` and `:on_tool_execution_completed` fire each time. They observe and do not change the state. See `c:Sagents.Middleware.callbacks/1`.
+
 ### before_model
 
-Called before each LLM call. Use for:
+Called once at the start of a run, before its first LLM call. Use for:
 - Validating/transforming messages
 - Adding context
-- Rate limiting
-- Token management
+- Trimming or summarizing the conversation before the run
 
 ```elixir
 defmodule MyApp.Middleware.ContextInjector do
@@ -270,10 +280,12 @@ end
 
 ### after_model
 
-Called after LLM responds. Use for:
-- Post-processing responses
-- Triggering HITL interrupts
-- Logging/telemetry
+Called once when a run finishes, after the LLM's final response and every tool it used. Use for:
+- Post-processing the final response
+- Interrupting so a person can review it (see [Triggering Interrupts](#triggering-interrupts))
+- Logging/telemetry for the run as a whole
+
+Requiring approval before a tool runs is not done here, because the tools have already run. Use `Sagents.Middleware.HumanInTheLoop`, which is checked before each batch of tools.
 
 ```elixir
 defmodule MyApp.Middleware.ResponseFilter do
@@ -302,7 +314,7 @@ end
 
 ## Triggering Interrupts
 
-Middleware can pause execution for human approval:
+Middleware can pause execution for human review of a finished response:
 
 ```elixir
 defmodule MyApp.Middleware.SensitiveTopicReview do
@@ -987,7 +999,7 @@ This approach keeps user-controlled content in a clearly delimited XML tag withi
 
 ### Per-Request Dynamic Content
 
-For truly per-request data (data that changes on every LLM call), use `before_model/2` to modify the most recent user message. Note that modifying older user messages breaks prompt caching for those messages, so only modify the latest message when possible.
+For data that must be fresh on every run, use `before_model/2` to modify the most recent user message. Note that modifying older user messages breaks prompt caching for those messages, so only modify the latest message when possible.
 
 ```elixir
 @impl true
